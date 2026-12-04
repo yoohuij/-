@@ -73,6 +73,7 @@ for amount in TIERS:
 for key, label in (('member', '서버원'), ('family', '팸원'), ('adult', '성인'), ('minor', '미성년자'), ('male', '남자'), ('female', '여자'), ('newface', '뉴페이스')):
     FIELDS[f'verify_{key}'] = Field(label, 'verification_settings', f'{key}_role', 'role', assignable=True)
 FIELDS['welcome'] = Field('환영 메시지', 'verification_settings', 'welcome', 'message')
+FIELDS['welcome_channel'] = Field('메인채팅방', 'verification_settings', 'welcome_channel', 'text')
 PAGES = {
     '회의': [('방 지정', ['meeting', 'chat', 'notice', 'reason', 'log'])],
     '후원': [('메시지·채널', ['donation_text', 'ranking_text', 'donation_channel', 'ranking_channel'])],
@@ -81,7 +82,7 @@ PAGES = {
     '관리자': [('관리자', ['admins']), ('업자 유저', ['deputy_users']), ('업자 역할', ['deputy_roles'])],
     '예외': [('개인 예외', ['exempt_users']), ('역할 예외', ['exempt_roles'])],
     '기타': [('무법지대', ['lawless_channel', 'lawless_notice', 'lawless_target']), ('닉네임·경고', ['nickname_auto', 'warning']), ('닉네임 제외 역할', ['nickname_exclusions']), ('테러방지·활동률', ['raid_log'])],
-    '인증': [('인증 역할·환영 메시지', [f'verify_{k}' for k in ('member', 'family', 'adult', 'minor', 'male', 'female', 'newface')] + ['welcome'])],
+    '인증': [('인증 역할·환영 메시지', [f'verify_{k}' for k in ('member', 'family', 'adult', 'minor', 'male', 'female', 'newface')] + ['welcome_channel', 'welcome'])],
 }
 
 
@@ -91,6 +92,8 @@ def ensure_verification(database):
         columns = {row[1] for row in db.execute('PRAGMA table_info(verification_settings)')}
         if 'newface_role' not in columns:
             db.execute('ALTER TABLE verification_settings ADD COLUMN newface_role INTEGER')
+        if 'welcome_channel' not in columns:
+            db.execute('ALTER TABLE verification_settings ADD COLUMN welcome_channel INTEGER')
 
 
 def render_verification_welcome(template, user_id):
@@ -140,6 +143,7 @@ class Store:
                 {'meeting', 'chat', 'notice', 'reason', 'log', 'lawless_channel'},
                 {'supporter', 'first', 'second', 'third', *(f'tier_{n}' for n in TIERS)},
                 {'lawless_channel', 'lawless_notice', 'lawless_target'},
+                {k for k, field in FIELDS.items() if field.table == 'verification_settings'},
             )
             for group in groups:
                 if group & changed:
@@ -269,6 +273,10 @@ class PanelFeature:
             values = set(draft[key]) - set(panel.base[key]) if field.multiple else [draft[key]]
             for value in values:
                 self.validate_reference(guild, key, value)
+        if any(FIELDS[k].table == 'verification_settings' for k in changed):
+            roles = [draft[k] for k in FIELDS if k.startswith('verify_') and draft[k] is not None]
+            if len(roles) != len(set(roles)):
+                raise ValueError('인증 역할 7개는 서로 다른 역할로 지정해 주세요.')
         for key in changed & {'donation_text', 'ranking_text'}:
             text = draft[key]
             if not text:
@@ -628,7 +636,7 @@ class Panel(discord.ui.LayoutView):
             if self.category == '기타' and keys == ['raid_log']:
                 box.add_item(discord.ui.TextDisplay(self.feature.info(self.guild.id)))
             if self.category == '인증':
-                box.add_item(discord.ui.TextDisplay('환영 메시지의 {user}는 인증한 유저 멘션으로 치환됩니다.\n현재는 설정만 저장하며 /인증 실행 기능은 추후 추가됩니다.'))
+                box.add_item(discord.ui.TextDisplay('/인증에서 나이·성별을 선택하고 전송하면 공통 역할 3개와 선택 역할 2개를 지급합니다.\n환영 메시지의 {user}는 인증한 유저 멘션이며, 지정한 메인채팅방에 전송됩니다.'))
             if self.category == '후원역할' and self.tab == 0 and self.base['_legacy_tiers']:
                 old = '\n'.join(f'{amount:,}원: <@&{role}>' for amount, role in self.base['_legacy_tiers'])
                 box.add_item(discord.ui.TextDisplay('**기존 다른 금액 단계**\n' + old[:700] + '\n금액별 역할을 변경·적용하면 기존 단계 전체를 위 5개 금액 설정으로 교체합니다.'))
@@ -746,4 +754,6 @@ def install(bot, ns):
 
     for name in REPLACED:
         bot.tree.remove_command(name)
+    import verification
+    feature.verification = verification.install(bot, feature)
     return feature
