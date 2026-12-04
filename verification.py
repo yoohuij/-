@@ -27,6 +27,11 @@ class Verification:
     def allowed(self, interaction):
         return interaction.guild is not None and not interaction.user.bot and not self.panel_feature.ns['is_suspended'](interaction.user.id)
 
+    def check_roles(self, member, config):
+        configured = {config[key] for key in ROLE_KEYS if config.get(key)}
+        if configured.intersection(role.id for role in member.roles):
+            raise ValueError('이미 인증 관련 역할을 보유하고 있어 인증을 사용할 수 없습니다. 변경이 필요하면 관리자에게 요청해 주세요.')
+
     async def complete(self, interaction, age, gender):
         if age not in ('adult', 'minor') or gender not in ('male', 'female'):
             raise ValueError('나이와 성별을 각각 선택해 주세요.')
@@ -48,6 +53,7 @@ class Verification:
                 raise ValueError('봇이 메인채팅방에 환영 메시지를 보낼 권한이 없습니다.')
             roles = {role.id: role for role in await guild.fetch_roles()}
             member = await guild.fetch_member(interaction.user.id)
+            self.check_roles(member, config)
             me = await guild.fetch_member(self.bot.user.id)
             if not me.guild_permissions.manage_roles:
                 raise ValueError('봇의 역할 관리 권한이 필요합니다.')
@@ -151,7 +157,7 @@ class VerificationPanel(discord.ui.LayoutView):
             except ValueError as exc:
                 result = str(exc)
             except (discord.HTTPException, TimeoutError):
-                result = '인증 처리를 완료하지 못했습니다. 일부 역할은 반영됐을 수 있습니다. 권한 확인 후 다시 전송해 주세요.'
+                result = '인증 처리를 완료하지 못했습니다. 일부 역할은 반영됐을 수 있으니 관리자에게 확인해 주세요.'
                 LOG.exception('인증 역할 처리 실패')
             except Exception:
                 result = '인증 처리 중 오류가 발생했습니다. 관리자에게 확인해 주세요.'
@@ -189,8 +195,18 @@ def install(bot, panel_feature):
         if not feature.allowed(interaction):
             await interaction.response.send_message('서버에서 본인 계정으로 인증해 주세요.', ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            member = await interaction.guild.fetch_member(interaction.user.id)
+            feature.check_roles(member, feature.settings(interaction.guild_id))
+        except ValueError as exc:
+            await interaction.edit_original_response(content=str(exc))
+            return
+        except discord.HTTPException:
+            await interaction.edit_original_response(content='현재 역할을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.')
+            return
         panel = VerificationPanel(feature, interaction)
-        await interaction.response.send_message(view=panel, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        await interaction.edit_original_response(view=panel, allowed_mentions=discord.AllowedMentions.none())
         panel.message = await interaction.original_response()
 
     return feature
