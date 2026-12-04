@@ -99,7 +99,7 @@ class Lawless:
         async with lock:
             config = self.settings(interaction.guild.id)
             if config is None:
-                await interaction.followup.send('먼저 `/무법지대지정`을 해 주세요.', ephemeral=True)
+                await interaction.followup.send('먼저 `/설정패널`의 기타 메뉴에서 무법지대를 지정해 주세요.', ephemeral=True)
                 return
             try:
                 async with asyncio.timeout(600):

@@ -5,6 +5,7 @@ import base64
 
 
 CONFIG = {
+    'verification_settings': {'member_role': 'roles', 'family_role': 'roles', 'adult_role': 'roles', 'minor_role': 'roles', 'male_role': 'roles', 'female_role': 'roles'},
     'meeting_settings': {'meeting_channel_id': 'channels', 'log_channel_id': 'channels', 'notice_channel_id': 'channels', 'reason_channel_id': 'channels'},
     'meeting_chat': {'channel_id': 'channels'},
     'warning_settings': {'role_id': 'roles'},
@@ -127,7 +128,7 @@ def apply(database, guild_id, settings, maps, *, moving=False):
                             problems.append(f'{table}: {column} 연결 불가')
                             valid = False
                         row[column] = new
-                for key in ('notice_template', 'ranking_template', 'notice', 'target_template'):
+                for key in ('notice_template', 'ranking_template', 'notice', 'target_template', 'welcome'):
                     if row.get(key):
                         row[key] = re.sub(r'<(@&|#)(\d+)>', lambda match:
                             f"<{match[1]}{maps['roles' if match[1] == '@&' else 'channels'].get(match[2], match[2])}>", row[key])
@@ -151,4 +152,3 @@ def apply(database, guild_id, settings, maps, *, moving=False):
             applied += 1
     archived = len(settings.get('__database__', {}).get('tables', {}))
     return f'설정·명단 {applied}종 적용 · 원본 DB 기록 {archived}종 보관' + (' · 확인 필요: ' + ' / '.join(dict.fromkeys(problems))[:650] if problems else '')
-

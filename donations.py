@@ -286,7 +286,7 @@ class DonationFeature:
                 and self.administrator_check(interaction.guild.id, interaction.user.id))
         ):
             return True
-        await interaction.response.send_message('봇 소유자 또는 /관리자 부여로 등록된 관리자만 사용할 수 있습니다.', ephemeral=True)
+        await interaction.response.send_message('봇 소유자 또는 설정패널에서 등록된 관리자만 사용할 수 있습니다.', ephemeral=True)
         return False
 
     async def owner_check(self, interaction):
@@ -308,7 +308,7 @@ class DonationFeature:
         channel = await self.channel(config['ranking_channel'])
         template = config['ranking_template']
         if not template:
-            raise ValueError('먼저 `/후원랭킹메시지`로 양식을 등록해 주세요.')
+            raise ValueError('먼저 `/설정패널`의 후원 메뉴에서 양식을 등록해 주세요.')
         totals = self.store.totals()
         content = render_ranking(template, totals)
         chunks = []
@@ -536,7 +536,7 @@ def install(bot, database, administrator_check=None):
             config = feature.store.settings(interaction.guild.id)
             send_notice = 금액 >= 10_000
             if send_notice and not config['notice_template']:
-                await interaction.followup.send('먼저 `/후원기록공지등록`으로 공지 양식을 등록해 주세요.', ephemeral=True)
+                await interaction.followup.send('먼저 `/설정패널`의 후원 메뉴에서 공지 양식을 등록해 주세요.', ephemeral=True)
                 return
             if send_notice:
                 try:
@@ -571,7 +571,7 @@ def install(bot, database, administrator_check=None):
             if not send_notice:
                 result += '\n이번 후원은 1만 원 미만이므로 기록방 공지는 생략했습니다.'
             if problems:
-                result += '\n' + '\n'.join(problems[:10]) + '\n기록은 이미 반영되었습니다. 같은 후원을 다시 기록하면 중복 합산됩니다. 랭킹은 `/후원랭킹메시지`로 다시 갱신할 수 있습니다.'
+                result += '\n' + '\n'.join(problems[:10]) + '\n기록은 이미 반영되었습니다. 같은 후원을 다시 기록하면 중복 합산됩니다. 랭킹은 `/설정패널`의 후원 메뉴에서 저장값 다시 반영으로 갱신할 수 있습니다.'
             await interaction.followup.send(result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @bot.tree.command(name='후원목록', description='봇 전체 누적 후원금액 순으로 20명씩 확인합니다.')
@@ -602,7 +602,7 @@ def install(bot, database, administrator_check=None):
                 except (ValueError, discord.HTTPException):
                     failures += 1
             if failures:
-                result += f'\n기록은 반영되었지만 {failures}개 서버의 랭킹 갱신에 실패했습니다. 같은 요청을 새로 실행하지 말고 `/후원랭킹메시지`로 갱신해 주세요.'
+                result += f'\n기록은 반영되었지만 {failures}개 서버의 랭킹 갱신에 실패했습니다. 같은 요청을 새로 실행하지 말고 `/설정패널`의 후원 메뉴에서 저장값 다시 반영으로 갱신해 주세요.'
             role_problems = await feature.sync_all_rank_roles()
             if role_problems:
                 result += '\n' + '\n'.join(role_problems[:10])

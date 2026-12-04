@@ -449,7 +449,7 @@ async def get_non_responders(
 ) -> tuple[discord.Message, list[discord.Member], int]:
     meeting_id = get_meeting_settings(guild.id).meeting_channel_id
     if meeting_id is None or not isinstance(guild.get_channel(meeting_id), (discord.VoiceChannel, discord.StageChannel)):
-        raise ValueError("먼저 `/회의방등록`으로 현재 사용할 회의방을 등록해 주세요.")
+        raise ValueError("먼저 `/설정패널`의 회의 메뉴에서 현재 사용할 회의방을 등록해 주세요.")
     message = await fetch_target_message(bot, target)
     responded_ids: set[int] = set()
 
@@ -853,7 +853,7 @@ class MeetingAnnouncementModal(discord.ui.Modal, title="회의 공지 작성"):
             return
         settings = get_meeting_settings(interaction.guild.id)
         if settings.notice_channel_id is None:
-            await interaction.response.send_message("먼저 `/공지방등록`으로 공지방을 지정해 주세요.", ephemeral=True)
+            await interaction.response.send_message("먼저 `/설정패널`의 회의 메뉴에서 공지방을 지정해 주세요.", ephemeral=True)
             return
         notice_channel = bot.get_channel(settings.notice_channel_id)
         if notice_channel is None:
@@ -1132,7 +1132,7 @@ async def meeting_notice(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("소유자 또는 등록된 관리자만 회의 공지를 보낼 수 있습니다.", ephemeral=True)
         return
     if get_meeting_settings(interaction.guild.id).notice_channel_id is None:
-        await interaction.response.send_message("먼저 `/공지방등록`으로 공지방을 지정해 주세요.", ephemeral=True)
+        await interaction.response.send_message("먼저 `/설정패널`의 회의 메뉴에서 공지방을 지정해 주세요.", ephemeral=True)
         return
     await interaction.response.send_modal(MeetingAnnouncementModal())
 
@@ -1209,7 +1209,7 @@ async def check_meeting_non_participants(interaction: discord.Interaction) -> No
         return
     meeting_channel_id = get_meeting_settings(interaction.guild.id).meeting_channel_id
     if meeting_channel_id is None:
-        await interaction.response.send_message("먼저 `/회의방등록`으로 회의방을 지정해 주세요.", ephemeral=True)
+        await interaction.response.send_message("먼저 `/설정패널`의 회의 메뉴에서 회의방을 지정해 주세요.", ephemeral=True)
         return
     await interaction.response.defer()
     members, total = await get_meeting_non_participants(interaction.guild, meeting_channel_id)
@@ -1304,7 +1304,7 @@ async def check_idle_members(interaction: discord.Interaction, 메시지_id: str
         return
     meeting_channel_id = get_meeting_settings(interaction.guild.id).meeting_channel_id
     if meeting_channel_id is None:
-        await interaction.response.send_message("먼저 `/회의방등록`으로 회의방을 지정해 주세요.", ephemeral=True)
+        await interaction.response.send_message("먼저 `/설정패널`의 회의 메뉴에서 회의방을 지정해 주세요.", ephemeral=True)
         return
     try:
         message_id = int(메시지_id)
@@ -1347,7 +1347,7 @@ async def check_idle_members(interaction: discord.Interaction, 메시지_id: str
 async def get_outside_reactors(guild, channel, message_id):
     meeting_id = get_meeting_settings(guild.id).meeting_channel_id
     if meeting_id is None:
-        raise ValueError("먼저 `/회의방등록`으로 회의방을 지정해 주세요.")
+        raise ValueError("먼저 `/설정패널`의 회의 메뉴에서 회의방을 지정해 주세요.")
     message = await find_guild_message(guild, channel, message_id)
     reacted_ids = await collect_reacted_ids(message)
     exempt_ids = get_notice_exemptions(guild.id)
@@ -1663,7 +1663,7 @@ def warning_role(guild: discord.Guild) -> discord.Role:
         row = connection.execute("SELECT role_id FROM warning_settings WHERE guild_id = ?", (guild.id,)).fetchone()
     role = guild.get_role(row[0]) if row else None
     if role is None:
-        raise ValueError("먼저 `/경고역할`로 사용할 역할을 지정해 주세요.")
+        raise ValueError("먼저 `/설정패널`의 기타 메뉴에서 사용할 역할을 지정해 주세요.")
     me = guild.me
     if role.is_default() or role.managed or me is None or not me.guild_permissions.manage_roles or role >= me.top_role:
         raise ValueError("봇의 역할 관리 권한을 켜고, 봇 역할을 경고 역할보다 위로 올려 주세요. 기본·자동 관리 역할은 사용할 수 없습니다.")
@@ -1811,7 +1811,7 @@ async def warning_list(interaction: discord.Interaction):
             row = connection.execute("SELECT role_id FROM warning_settings WHERE guild_id = ?", (interaction.guild.id,)).fetchone()
         role = interaction.guild.get_role(row[0]) if row else None
         if role is None:
-            raise ValueError("먼저 `/경고역할`을 지정해 주세요.")
+            raise ValueError("먼저 `/설정패널`의 기타 메뉴에서 경고역할을 지정해 주세요.")
         members = [m async for m in interaction.guild.fetch_members(limit=None) if not m.bot and role in m.roles]
         view = WarningListView(interaction.user.id, members)
         await interaction.followup.send(embed=view.embed(), view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
@@ -2503,6 +2503,9 @@ async def reconcile_backup_settings(guild):
 
 antiraid_feature.reconcile_settings = reconcile_backup_settings
 
+import settings_panel
+settings_panel_feature = settings_panel.install(bot, globals())
+
 
 for command in bot.tree.walk_commands():
     command.description = '·'
@@ -2525,4 +2528,3 @@ if __name__ == "__main__":
         asyncio.run(run_bot(token))
     except KeyboardInterrupt:
         pass
-
