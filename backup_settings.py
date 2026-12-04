@@ -5,7 +5,7 @@ import base64
 
 
 CONFIG = {
-    'verification_settings': {'member_role': 'roles', 'family_role': 'roles', 'adult_role': 'roles', 'minor_role': 'roles', 'male_role': 'roles', 'female_role': 'roles'},
+    'verification_settings': {'member_role': 'roles', 'family_role': 'roles', 'adult_role': 'roles', 'minor_role': 'roles', 'male_role': 'roles', 'female_role': 'roles', 'newface_role': 'roles'},
     'meeting_settings': {'meeting_channel_id': 'channels', 'log_channel_id': 'channels', 'notice_channel_id': 'channels', 'reason_channel_id': 'channels'},
     'meeting_chat': {'channel_id': 'channels'},
     'warning_settings': {'role_id': 'roles'},

@@ -70,7 +70,7 @@ FIELDS = {
 }
 for amount in TIERS:
     FIELDS[f'tier_{amount}'] = Field(f'{amount}만 원 이상', 'donation_tiers', 'role_id', 'role', 'bot_owner', where=('amount', amount * 10000), assignable=True)
-for key, label in (('member', '서버원'), ('family', '팸원'), ('adult', '성인'), ('minor', '미성년자'), ('male', '남자'), ('female', '여자')):
+for key, label in (('member', '서버원'), ('family', '팸원'), ('adult', '성인'), ('minor', '미성년자'), ('male', '남자'), ('female', '여자'), ('newface', '뉴페이스')):
     FIELDS[f'verify_{key}'] = Field(label, 'verification_settings', f'{key}_role', 'role', assignable=True)
 FIELDS['welcome'] = Field('환영 메시지', 'verification_settings', 'welcome', 'message')
 PAGES = {
@@ -81,13 +81,20 @@ PAGES = {
     '관리자': [('관리자', ['admins']), ('업자 유저', ['deputy_users']), ('업자 역할', ['deputy_roles'])],
     '예외': [('개인 예외', ['exempt_users']), ('역할 예외', ['exempt_roles'])],
     '기타': [('무법지대', ['lawless_channel', 'lawless_notice', 'lawless_target']), ('닉네임·경고', ['nickname_auto', 'warning']), ('닉네임 제외 역할', ['nickname_exclusions']), ('테러방지·활동률', ['raid_log'])],
-    '인증': [('인증 역할·환영 메시지', [f'verify_{k}' for k in ('member', 'family', 'adult', 'minor', 'male', 'female')] + ['welcome'])],
+    '인증': [('인증 역할·환영 메시지', [f'verify_{k}' for k in ('member', 'family', 'adult', 'minor', 'male', 'female', 'newface')] + ['welcome'])],
 }
 
 
 def ensure_verification(database):
     with closing(database()) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS verification_settings (guild_id INTEGER PRIMARY KEY, member_role INTEGER, family_role INTEGER, adult_role INTEGER, minor_role INTEGER, male_role INTEGER, female_role INTEGER, welcome TEXT)')
+        columns = {row[1] for row in db.execute('PRAGMA table_info(verification_settings)')}
+        if 'newface_role' not in columns:
+            db.execute('ALTER TABLE verification_settings ADD COLUMN newface_role INTEGER')
+
+
+def render_verification_welcome(template, user_id):
+    return (template or '').replace('{user}', f'<@{int(user_id)}>')
 
 
 def condition(field, guild_id):
@@ -377,6 +384,8 @@ class TextModal(discord.ui.Modal):
         super().__init__(title=field.label[:45], timeout=600)
         self.panel, self.key, self.revision = panel, key, panel.revision
         self.input = discord.ui.TextInput(label=field.label[:45], style=discord.TextStyle.paragraph, default=panel.draft[key] or '', required=False, max_length=field.limit)
+        if key == 'welcome':
+            self.input.placeholder = '{user}님, 인증을 완료하셨습니다. 환영합니다!'
         self.add_item(self.input)
 
     async def on_submit(self, interaction):
@@ -603,6 +612,9 @@ class Panel(discord.ui.LayoutView):
                             return
                         await interaction.response.send_modal(TextModal(self, k))
                     box.add_item(discord.ui.Section(discord.ui.TextDisplay(self.display(key, value)), accessory=self.button('수정', edit)))
+                    if key == 'welcome' and value:
+                        preview = render_verification_welcome(value, self.user_id)
+                        box.add_item(discord.ui.TextDisplay('**미리보기 · 본인 기준**\n' + preview[:650]))
                 elif field.kind == 'toggle':
                     async def toggle(interaction, k=key):
                         self.draft[k] = not self.draft[k]
@@ -616,7 +628,7 @@ class Panel(discord.ui.LayoutView):
             if self.category == '기타' and keys == ['raid_log']:
                 box.add_item(discord.ui.TextDisplay(self.feature.info(self.guild.id)))
             if self.category == '인증':
-                box.add_item(discord.ui.TextDisplay('인증 역할·환영 메시지만 저장합니다. /인증 실행 기능은 추후 추가됩니다.'))
+                box.add_item(discord.ui.TextDisplay('환영 메시지의 {user}는 인증한 유저 멘션으로 치환됩니다.\n현재는 설정만 저장하며 /인증 실행 기능은 추후 추가됩니다.'))
             if self.category == '후원역할' and self.tab == 0 and self.base['_legacy_tiers']:
                 old = '\n'.join(f'{amount:,}원: <@&{role}>' for amount, role in self.base['_legacy_tiers'])
                 box.add_item(discord.ui.TextDisplay('**기존 다른 금액 단계**\n' + old[:700] + '\n금액별 역할을 변경·적용하면 기존 단계 전체를 위 5개 금액 설정으로 교체합니다.'))
