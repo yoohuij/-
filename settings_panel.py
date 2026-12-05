@@ -39,11 +39,13 @@ class Field:
 
 
 FIELDS = {
+    'member_join_log': Field('서버 입장 로그방', 'member_log_settings', 'join_channel', 'text'),
+    'member_leave_log': Field('서버 퇴장 로그방', 'member_log_settings', 'leave_channel', 'text'),
     'meeting': Field('회의방', 'meeting_settings', 'meeting_channel_id', 'voice'),
     'chat': Field('회의채팅방', 'meeting_chat', 'channel_id', 'text'),
     'notice': Field('회의공지방', 'meeting_settings', 'notice_channel_id', 'text'),
     'reason': Field('불참사유방', 'meeting_settings', 'reason_channel_id', 'text'),
-    'log': Field('입퇴장 로그방', 'meeting_settings', 'log_channel_id', 'text'),
+    'log': Field('회의방 입퇴장 로그방', 'meeting_settings', 'log_channel_id', 'text'),
     'donation_text': Field('후원메시지', 'donation_settings', 'notice_template', 'message', 'registered', limit=1500),
     'ranking_text': Field('후원랭킹 메시지', 'donation_settings', 'ranking_template', 'message', 'registered', limit=1500),
     'donation_channel': Field('후원기록방', 'donation_settings', 'notice_channel', 'text', 'bot_owner'),
@@ -81,7 +83,7 @@ PAGES = {
     '카테고리': [('일반 역할카테고리', ['categories']), ('특수역할카테고리', ['special', 'end'])],
     '관리자': [('관리자', ['admins']), ('업자 유저', ['deputy_users']), ('업자 역할', ['deputy_roles'])],
     '예외': [('개인 예외', ['exempt_users']), ('역할 예외', ['exempt_roles'])],
-    '기타': [('무법지대', ['lawless_channel', 'lawless_notice', 'lawless_target']), ('닉네임·경고', ['nickname_auto', 'warning']), ('닉네임 제외 역할', ['nickname_exclusions']), ('테러방지·활동률', ['raid_log'])],
+    '기타': [('서버 입퇴장 로그', ['member_join_log', 'member_leave_log']), ('무법지대', ['lawless_channel', 'lawless_notice', 'lawless_target']), ('닉네임·경고', ['nickname_auto', 'warning']), ('닉네임 제외 역할', ['nickname_exclusions']), ('테러방지·활동률', ['raid_log'])],
     '인증': [('인증 역할·환영 메시지', [f'verify_{k}' for k in ('member', 'family', 'adult', 'minor', 'male', 'female', 'newface')] + ['welcome_channel', 'welcome'])],
 }
 
@@ -207,6 +209,8 @@ class PanelFeature:
         self.store = Store(ns['database'])
         self.lock = asyncio.Lock()
         ensure_verification(ns['database'])
+        from member_logs import ensure_settings
+        ensure_settings(ns['database'])
 
     def initialize(self):
         for name, method in (('meeting_chat_feature', 'connect'), ('donation_feature', None), ('category_feature', 'connect'), ('lawless_feature', 'connect'), ('deputy_feature', 'connect'), ('voice_activity_feature', 'connect')):
@@ -256,6 +260,8 @@ class PanelFeature:
             if not valid:
                 raise ValueError(f'{field.label}: 올바른 서버 채널을 선택해 주세요.')
             perms = channel.permissions_for(guild.me)
+            if key in ('member_join_log', 'member_leave_log') and not perms.embed_links:
+                raise ValueError('로그방에서 봇의 링크 첨부 권한이 필요합니다.')
             if not perms.view_channel or (field.kind == 'text' and not perms.send_messages):
                 raise ValueError(f'{field.label}: 봇의 채널 보기·메시지 보내기 권한을 확인해 주세요.')
         elif field.kind == 'user':
@@ -348,6 +354,8 @@ class PanelFeature:
         return changed
 
     async def refresh(self, guild, changed):
+        if 'member_join_log' in changed:
+            await self.member_logs.seed(guild)
         problems = []
         donation = self.ns['donation_feature']
         if changed & {'supporter', 'first', 'second', 'third', *(f'tier_{n}' for n in TIERS), 'ranking_channel', 'ranking_text'}:
@@ -756,4 +764,6 @@ def install(bot, ns):
         bot.tree.remove_command(name)
     import verification
     feature.verification = verification.install(bot, feature)
+    import member_logs
+    feature.member_logs = member_logs.install(bot, ns['database'])
     return feature
