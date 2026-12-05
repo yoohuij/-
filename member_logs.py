@@ -3,6 +3,7 @@ import logging
 from contextlib import closing
 
 import discord
+from discord import app_commands
 
 
 LOG = logging.getLogger(__name__)
@@ -33,12 +34,46 @@ class MemberLogs:
         self.bot, self.database = bot, database
         self.snapshots = {}
         self.locks = {}
+        self.setup_locks = {}
         ensure_settings(database)
 
     def settings(self, guild_id):
         with closing(self.database()) as db:
             row = db.execute('SELECT join_channel,leave_channel FROM member_log_settings WHERE guild_id=?', (guild_id,)).fetchone()
         return row or (None, None)
+
+    async def create_channels(self, guild):
+        async with self.setup_locks.setdefault(guild.id, asyncio.Lock()):
+            if not guild.me.guild_permissions.manage_channels:
+                raise ValueError('봇의 채널 관리 권한이 필요합니다.')
+            categories = [c for c in guild.categories if c.name == '입퇴장로그']
+            if len(categories) > 1:
+                raise ValueError('입퇴장로그 카테고리가 여러 개 있습니다. 하나만 남기거나 이름을 구분해 주세요.')
+            category = categories[0] if categories else await guild.create_category('입퇴장로그', reason='입퇴장 로그 자동 설정')
+            await category.edit(position=0, reason='입퇴장 로그 카테고리 맨 위 배치')
+            saved = self.settings(guild.id)
+            channels = []
+            for index, name in enumerate(('╭『📥』ㆍ입장로그', '╰『📤』ㆍ퇴장로그')):
+                matches = [c for c in category.text_channels if c.name == name]
+                if len(matches) > 1:
+                    raise ValueError(f'{name} 채널이 여러 개 있습니다. 중복 채널 이름을 구분해 주세요.')
+                channel = matches[0] if matches else None
+                previous = guild.get_channel(saved[index]) if saved[index] else None
+                if channel is None and isinstance(previous, discord.TextChannel) and previous.name == name:
+                    channel = previous
+                    await channel.edit(category=category, reason='입퇴장 로그 카테고리 정리')
+                if channel is None:
+                    channel = await guild.create_text_channel(name, category=category, reason='입퇴장 로그 자동 설정')
+                permissions = channel.permissions_for(guild.me)
+                if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+                    await channel.set_permissions(guild.me, view_channel=True, send_messages=True, embed_links=True, reason='입퇴장 로그 전송 권한 설정')
+                channels.append(channel)
+            await channels[0].edit(position=0, reason='입장 로그 위쪽 배치')
+            await channels[1].edit(position=1, reason='퇴장 로그 아래쪽 배치')
+            with closing(self.database()) as db, db:
+                db.execute('INSERT INTO member_log_settings VALUES (?,?,?) ON CONFLICT(guild_id) DO UPDATE SET join_channel=excluded.join_channel,leave_channel=excluded.leave_channel', (guild.id, channels[0].id, channels[1].id))
+            await self.seed(guild)
+            return channels
 
     async def read_invites(self, guild):
         try:
@@ -110,8 +145,27 @@ class MemberLogs:
         await self.send(member, False)
 
 
-def install(bot, database):
+def install(bot, database, panel_feature):
     feature = MemberLogs(bot, database)
+
+    @bot.tree.command(name='입퇴장로그생성', description='·')
+    @app_commands.guild_only()
+    async def create_logs(interaction: discord.Interaction):
+        if not panel_feature.allowed(interaction, 'owner'):
+            await interaction.response.send_message('봇 소유자 또는 서버 소유자만 사용할 수 있습니다.', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            channels = await feature.create_channels(interaction.guild)
+        except ValueError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+        except discord.HTTPException:
+            LOG.exception('입퇴장 로그 채널 생성 실패')
+            await interaction.followup.send('채널 설정을 완료하지 못했습니다. 봇의 채널 관리 권한을 확인하고 다시 실행해 주세요. 이미 생성된 채널은 재사용합니다.', ephemeral=True)
+            return
+        await interaction.followup.send(f'입퇴장 로그 설정을 완료했습니다.\n입장: {channels[0].mention}\n퇴장: {channels[1].mention}', ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
     for event, handler in (('on_ready', feature.ready), ('on_guild_join', feature.seed), ('on_member_join', feature.joined), ('on_member_remove', feature.left), ('on_invite_create', feature.invite_created), ('on_invite_delete', feature.invite_deleted)):
         original = getattr(bot, event, None)
         async def wrapped(*args, previous=original, callback=handler):
