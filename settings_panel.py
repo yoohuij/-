@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, closing
 from dataclasses import dataclass
 
 import discord
+from role_access import CATEGORIES as ROLE_CATEGORIES
 from discord import app_commands
 
 
@@ -19,7 +20,7 @@ REPLACED = (
     '관리자', '업자', '예외설정', '예외설정역할', '예외목록',
     '역할예외설정', '역할예외제거', '예외역할목록', '경고역할', '무법지대지정',
 )
-CATEGORIES = ('회의', '후원', '후원역할', '카테고리', '관리자', '예외', '기타', '인증')
+CATEGORIES = ('회의', '후원', '후원역할', '카테고리', '역할', '외활', '예외', '기타', '인증')
 TIERS = (300, 100, 60, 40, 20)
 PAGE_SIZE = 6
 
@@ -55,9 +56,6 @@ FIELDS = {
     'categories': Field('일반 역할카테고리', 'role_categories', 'role_id', 'role', multiple=True, assignable=True),
     'special': Field('특수역할카테고리', 'special_role_categories', 'role_id', 'role', multiple=True, assignable=True),
     'end': Field('마지막 특수카테고리', 'special_category_end', 'role_id', 'role'),
-    'admins': Field('관리자', 'global_administrators', 'user_id', 'user', 'bot_owner', True, 'global'),
-    'deputy_users': Field('업자 · 유저', 'meeting_deputies', 'target_id', 'user', 'registered', True, where=('kind', 'user')),
-    'deputy_roles': Field('업자 · 역할', 'meeting_deputies', 'target_id', 'role', 'registered', True, where=('kind', 'role')),
     'exempt_users': Field('개인 예외', 'global_exemptions', 'user_id', 'user', 'bot_owner', True, 'global'),
     'exempt_roles': Field('역할 예외', 'role_exemptions', 'role_id', 'role', 'bot_owner', True),
     'nickname_exclusions': Field('자동 닉네임 제외 역할', 'nickname_excluded_roles', 'role_id', 'role', multiple=True),
@@ -68,6 +66,9 @@ FIELDS = {
     'lawless_target': Field('무법지대 대상 메시지 · {user}', 'lawless_settings', 'target_template', 'message', limit=1500),
     'raid_log': Field('테러방지 기록방', 'raid_config', 'log_channel', 'text'),
 }
+for number, label in enumerate(ROLE_CATEGORIES):
+    FIELDS[f'profile_{number}'] = Field(label, 'profile_roles', 'role_id', 'role', where=('category', label))
+FIELDS['away_channel'] = Field('외활 요청방', 'away_settings', 'channel_id', 'text')
 for amount in TIERS:
     FIELDS[f'tier_{amount}'] = Field(f'{amount}만 원 이상', 'donation_tiers', 'role_id', 'role', 'bot_owner', where=('amount', amount * 10000), assignable=True)
 for key, label in (('member', '서버원'), ('family', '팸원'), ('adult', '성인'), ('minor', '미성년자'), ('male', '남자'), ('female', '여자'), ('newface', '뉴페이스')):
@@ -79,7 +80,8 @@ PAGES = {
     '후원': [('메시지·채널', ['donation_text', 'ranking_text', 'donation_channel', 'ranking_channel'])],
     '후원역할': [('금액별 역할', [f'tier_{n}' for n in TIERS]), ('기본·순위 역할', ['supporter', 'first', 'second', 'third'])],
     '카테고리': [('일반 역할카테고리', ['categories']), ('특수역할카테고리', ['special', 'end'])],
-    '관리자': [('관리자', ['admins']), ('업자 유저', ['deputy_users']), ('업자 역할', ['deputy_roles'])],
+    '역할': [('운영 역할', [f'profile_{n}' for n in range(len(ROLE_CATEGORIES))])],
+    '외활': [('외활 요청방', ['away_channel'])],
     '예외': [('개인 예외', ['exempt_users']), ('역할 예외', ['exempt_roles'])],
     '기타': [('무법지대', ['lawless_channel', 'lawless_notice', 'lawless_target']), ('닉네임·경고', ['nickname_auto', 'warning']), ('닉네임 제외 역할', ['nickname_exclusions']), ('테러방지·활동률', ['raid_log'])],
     '인증': [('인증 역할·환영 메시지', [f'verify_{k}' for k in ('member', 'family', 'adult', 'minor', 'male', 'female', 'newface')] + ['welcome_channel', 'welcome'])],
@@ -159,6 +161,12 @@ class Store:
                     role_id = draft[f'tier_{amount}']
                     if role_id is not None:
                         db.execute('INSERT INTO donation_tiers VALUES (?,?,?)', (guild_id, amount * 10000, role_id))
+            profile_keys = {k for k in FIELDS if k.startswith('profile_')}
+            if changed & profile_keys:
+                if any(current[k] != base[k] for k in profile_keys):
+                    raise ValueError('운영 역할 설정이 변경됐습니다. 패널을 다시 열어 주세요.')
+                for key in changed & profile_keys:
+                    db.execute('DELETE FROM profile_roles WHERE guild_id=? AND category=?', (guild_id, FIELDS[key].where[1]))
             grouped = {}
             for key in sorted(changed):
                 if key in tier_keys:
@@ -166,7 +174,7 @@ class Store:
                 field = FIELDS[key]
                 clause, values = condition(field, guild_id)
                 value = draft[key]
-                if field.multiple or field.where or field.kind == 'toggle' or field.table in ('meeting_chat', 'warning_settings', 'special_category_end', 'donation_supporter_role'):
+                if field.multiple or field.where or field.kind == 'toggle' or field.table in ('meeting_chat', 'warning_settings', 'special_category_end', 'donation_supporter_role', 'away_settings'):
                     db.execute(f'DELETE FROM {field.table}' + clause, values)
                     items = value if field.multiple else ([guild_id] if field.kind == 'toggle' and value else ([] if value is None or field.kind == 'toggle' else [value]))
                     for item in items:
@@ -275,6 +283,10 @@ class PanelFeature:
             values = set(draft[key]) - set(panel.base[key]) if field.multiple else [draft[key]]
             for value in values:
                 self.validate_reference(guild, key, value)
+        if any(k.startswith('profile_') for k in changed):
+            roles = [draft[k] for k in FIELDS if k.startswith('profile_') and draft[k] is not None]
+            if len(roles) != len(set(roles)):
+                raise ValueError('운영 분류별 역할은 서로 다르게 지정해 주세요.')
         if any(FIELDS[k].table == 'verification_settings' for k in changed):
             roles = [draft[k] for k in FIELDS if k.startswith('verify_') and draft[k] is not None]
             if len(roles) != len(set(roles)):
@@ -761,3 +773,4 @@ def install(bot, ns):
     import member_logs
     feature.member_logs = member_logs.install(bot, ns['database'], feature)
     return feature
+

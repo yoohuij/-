@@ -105,13 +105,17 @@ class AntiRaid:
     def lock(self, guild_id):
         return self.locks.setdefault(guild_id, asyncio.Lock())
 
-    def registered(self, user_id):
-        with closing(self.database()) as db:
-            return db.execute("SELECT 1 FROM global_administrators WHERE user_id=?", (user_id,)).fetchone() is not None
+    def registered(self, user_id, guild_id=None):
+        guilds = [self.bot.get_guild(guild_id)] if guild_id is not None else self.bot.guilds
+        for guild in guilds:
+            member = guild.get_member(user_id) if guild else None
+            if member and self.bot.profile_store.has_role_category(guild.id, member.roles, ('서버장', '총관리자')):
+                return True
+        return False
 
     def manager(self, interaction):
         return (interaction.guild is not None and not self.blocked(interaction.user.id)
-                and (self.owner_check(interaction) or self.registered(interaction.user.id)))
+                and (self.owner_check(interaction) or self.registered(interaction.user.id, interaction.guild.id)))
 
     def backup(self, guild_id):
         with closing(self.database()) as db:
@@ -260,7 +264,7 @@ class AntiRaid:
                         member = await entry.guild.fetch_member(actor)
                     except discord.NotFound:
                         member = None
-                    if self.registered(actor) or self.blocked(actor):
+                    if self.registered(actor, entry.guild.id) or self.blocked(actor):
                         if member is None:
                             with closing(self.database()) as db, db:
                                 db.execute("INSERT INTO raid_suspects VALUES (?,?,?,1) ON CONFLICT(guild_id,user_id) DO UPDATE SET active=1",(entry.guild.id,actor,"[]"))

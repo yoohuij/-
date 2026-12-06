@@ -78,7 +78,7 @@ class Verification:
                 return '인증 역할 5개를 확인·반영했습니다. 이미 인증한 유저이므로 환영 메시지는 다시 보내지 않습니다.'
             from settings_panel import render_verification_welcome
             try:
-                message = await channel.send(render_verification_welcome(config['welcome'], member.id), allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=member.id)], roles=False, everyone=False, replied_user=False))
+                message = await channel.send(render_verification_welcome(config['welcome'], member.id), allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False, replied_user=False))
             except discord.HTTPException:
                 with closing(self.database()) as db, db:
                     db.execute("UPDATE verification_completions SET welcome_status='failed' WHERE guild_id=? AND user_id=?", (guild.id, member.id))
@@ -210,3 +210,4 @@ def install(bot, panel_feature):
         panel.message = await interaction.original_response()
 
     return feature
+

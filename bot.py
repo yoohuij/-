@@ -362,12 +362,9 @@ def is_bot_administrator(guild_id: int, user_id: int) -> bool:
     pass
     if is_suspended(user_id):
         return False
-    with closing(database()) as connection:
-        row = connection.execute(
-            "SELECT 1 FROM global_administrators WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-    return row is not None
+    guild = bot.get_guild(guild_id)
+    member = guild.get_member(user_id) if guild else None
+    return member is not None and bot.profile_store.has_role_category(guild_id, member.roles, ('서버장', '총관리자'))
 
 
 def set_bot_administrator(guild_id: int, user_id: int, is_administrator: bool) -> None:
@@ -2503,6 +2500,9 @@ async def reconcile_backup_settings(guild):
 
 antiraid_feature.reconcile_settings = reconcile_backup_settings
 
+import external_activity
+external_activity.install(bot, globals())
+
 import settings_panel
 settings_panel_feature = settings_panel.install(bot, globals())
 
@@ -2528,3 +2528,4 @@ if __name__ == "__main__":
         asyncio.run(run_bot(token))
     except KeyboardInterrupt:
         pass
+

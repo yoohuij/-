@@ -5,6 +5,9 @@ import base64
 
 
 CONFIG = {
+    'profile_roles': {'role_id': 'roles'},
+    'away_settings': {'channel_id': 'channels'},
+    'external_permits': {},
     'member_log_settings': {'join_channel': 'channels', 'leave_channel': 'channels'},
     'verification_settings': {'member_role': 'roles', 'family_role': 'roles', 'adult_role': 'roles', 'minor_role': 'roles', 'male_role': 'roles', 'female_role': 'roles', 'newface_role': 'roles', 'welcome_channel': 'channels'},
     'meeting_settings': {'meeting_channel_id': 'channels', 'log_channel_id': 'channels', 'notice_channel_id': 'channels', 'reason_channel_id': 'channels'},
@@ -153,3 +156,4 @@ def apply(database, guild_id, settings, maps, *, moving=False):
             applied += 1
     archived = len(settings.get('__database__', {}).get('tables', {}))
     return f'설정·명단 {applied}종 적용 · 원본 DB 기록 {archived}종 보관' + (' · 확인 필요: ' + ' / '.join(dict.fromkeys(problems))[:650] if problems else '')
+
