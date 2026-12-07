@@ -5,6 +5,7 @@ import base64
 
 
 CONFIG = {
+    'away_ratios': {},
     'profile_roles': {'role_id': 'roles'},
     'away_settings': {'channel_id': 'channels'},
     'external_permits': {},

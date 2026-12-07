@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import discord
 from role_access import CATEGORIES as ROLE_CATEGORIES
+from away_ratio import parse_duration, format_duration, ensure_ratio, DEFAULT_ACTIVITY, DEFAULT_AWAY
 from discord import app_commands
 
 
@@ -69,6 +70,8 @@ FIELDS = {
 for number, label in enumerate(ROLE_CATEGORIES):
     FIELDS[f'profile_{number}'] = Field(label, 'profile_roles', 'role_id', 'role', where=('category', label))
 FIELDS['away_channel'] = Field('외활 요청방', 'away_settings', 'channel_id', 'text')
+FIELDS['away_activity'] = Field('활동시간', 'away_ratios', 'activity_seconds', 'duration')
+FIELDS['away_duration'] = Field('외활시간', 'away_ratios', 'away_seconds', 'duration')
 for amount in TIERS:
     FIELDS[f'tier_{amount}'] = Field(f'{amount}만 원 이상', 'donation_tiers', 'role_id', 'role', 'bot_owner', where=('amount', amount * 10000), assignable=True)
 for key, label in (('member', '서버원'), ('family', '팸원'), ('adult', '성인'), ('minor', '미성년자'), ('male', '남자'), ('female', '여자'), ('newface', '뉴페이스')):
@@ -81,7 +84,7 @@ PAGES = {
     '후원역할': [('금액별 역할', [f'tier_{n}' for n in TIERS]), ('기본·순위 역할', ['supporter', 'first', 'second', 'third'])],
     '카테고리': [('일반 역할카테고리', ['categories']), ('특수역할카테고리', ['special', 'end'])],
     '역할': [('운영 역할', [f'profile_{n}' for n in range(len(ROLE_CATEGORIES))])],
-    '외활': [('외활 요청방', ['away_channel'])],
+    '외활': [('시간 비율·요청방', ['away_activity', 'away_duration', 'away_channel'])],
     '예외': [('개인 예외', ['exempt_users']), ('역할 예외', ['exempt_roles'])],
     '기타': [('무법지대', ['lawless_channel', 'lawless_notice', 'lawless_target']), ('닉네임·경고', ['nickname_auto', 'warning']), ('닉네임 제외 역할', ['nickname_exclusions']), ('테러방지·활동률', ['raid_log'])],
     '인증': [('인증 역할·환영 메시지', [f'verify_{k}' for k in ('member', 'family', 'adult', 'minor', 'male', 'female', 'newface')] + ['welcome_channel', 'welcome'])],
@@ -129,6 +132,9 @@ class Store:
                 clause, values = condition(field, guild_id)
                 rows = db.execute(f'SELECT {field.column} FROM {field.table}' + clause, values).fetchall()
             result[key] = sorted({r[0] for r in rows}) if field.multiple else (bool(rows) if field.kind == 'toggle' else (rows[0][0] if rows else None))
+        for key, default in (('away_activity', DEFAULT_ACTIVITY), ('away_duration', DEFAULT_AWAY)):
+            if result[key] is None:
+                result[key] = default
         result['_legacy_tiers'] = db.execute('SELECT amount,role_id FROM donation_tiers WHERE guild_id=? AND amount NOT IN (200000,400000,600000,1000000,3000000) ORDER BY amount', (guild_id,)).fetchall() if 'donation_tiers' in tables else []
         return result
 
@@ -141,6 +147,7 @@ class Store:
             current = self.read(guild_id, db)
             protected = set(changed)
             groups = (
+                {'away_activity', 'away_duration'},
                 {'categories', 'special', 'end', 'exempt_roles'},
                 {'meeting', 'chat', 'notice', 'reason', 'log', 'lawless_channel'},
                 {'supporter', 'first', 'second', 'third', *(f'tier_{n}' for n in TIERS)},
@@ -215,6 +222,7 @@ class PanelFeature:
         self.store = Store(ns['database'])
         self.lock = asyncio.Lock()
         ensure_verification(ns['database'])
+        ensure_ratio(ns['database'])
         from member_logs import ensure_settings
         ensure_settings(ns['database'])
 
@@ -280,6 +288,8 @@ class PanelFeature:
             field = FIELDS[key]
             if not self.allowed(interaction, field.permission):
                 raise ValueError(f'{field.label}: 변경 권한이 없습니다.')
+            if field.kind == 'duration' and (not isinstance(draft[key], int) or draft[key] <= 0 or draft[key] % 60):
+                raise ValueError(f'{field.label}: 올바른 시간·분을 입력해 주세요.')
             values = set(draft[key]) - set(panel.base[key]) if field.multiple else [draft[key]]
             for value in values:
                 self.validate_reference(guild, key, value)
@@ -406,6 +416,12 @@ class TextModal(discord.ui.Modal):
         super().__init__(title=field.label[:45], timeout=600)
         self.panel, self.key, self.revision = panel, key, panel.revision
         self.input = discord.ui.TextInput(label=field.label[:45], style=discord.TextStyle.paragraph, default=panel.draft[key] or '', required=False, max_length=field.limit)
+        if field.kind == 'duration':
+            self.input.style = discord.TextStyle.short
+            self.input.default = format_duration(panel.draft[key])
+            self.input.required = True
+            self.input.max_length = 8
+            self.input.placeholder = '시간.분 (예: 4.30 = 4시간 30분, 1 = 1시간)'
         if key == 'welcome':
             self.input.placeholder = '{user}님, 인증을 완료하셨습니다. 환영합니다!'
         self.add_item(self.input)
@@ -423,7 +439,12 @@ class TextModal(discord.ui.Modal):
         if not panel.feature.allowed(interaction, FIELDS[self.key].permission):
             await interaction.response.send_message('설정 변경 권한이 없습니다.', ephemeral=True)
             return
-        panel.draft[self.key] = self.input.value.strip() or None
+        try:
+            value = parse_duration(self.input.value) if FIELDS[self.key].kind == 'duration' else self.input.value.strip() or None
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        panel.draft[self.key] = value
         panel.revision += 1
         await panel.redraw(interaction)
 
@@ -444,6 +465,7 @@ class Panel(discord.ui.LayoutView):
         self.category = None
         self.tab = self.page = self.revision = 0
         self.closed = self.busy = False
+        self.completed = False
         self.message = None
         self.operation_lock = asyncio.Lock()
         self.status = ''
@@ -463,9 +485,40 @@ class Panel(discord.ui.LayoutView):
         return True
 
     async def interaction_check(self, interaction):
+        if (interaction.data or {}).get('custom_id') in ('settings-panel:confirm', 'settings-panel:close'):
+            return await self.completion_authorized(interaction)
         if self.closed and self.pending_refresh and (interaction.data or {}).get('custom_id') == 'settings-panel:retry':
             return await self.retry_authorized(interaction)
         return await self.authorize(interaction)
+
+    async def completion_authorized(self, interaction):
+        if not self.completed or not self.closed or self.busy or interaction.user.id != self.user_id or interaction.guild_id != self.guild.id:
+            await interaction.response.send_message('이 완료 화면을 사용할 수 없습니다.', ephemeral=True)
+            return False
+        return True
+
+    async def reopen(self, interaction):
+        async with self.operation_lock:
+            if not await self.completion_authorized(interaction):
+                return
+            if not self.feature.allowed(interaction, 'manager'):
+                await interaction.response.send_message('설정패널을 열 권한이 없습니다.', ephemeral=True)
+                return
+            panel = Panel(self.feature, interaction)
+            panel.message = self.message or interaction.message
+            await interaction.response.edit_message(view=panel, allowed_mentions=discord.AllowedMentions.none())
+            self.completed = False
+            self.stop()
+
+    async def close_completed(self, interaction):
+        async with self.operation_lock:
+            if not await self.completion_authorized(interaction):
+                return
+            self.completed = False
+            self.pending_refresh.clear()
+            self.status = '설정패널을 닫았습니다. 저장된 설정은 유지됩니다.'
+            await self.redraw(interaction)
+            self.stop()
 
     async def retry_authorized(self, interaction):
         if self.busy or interaction.user.id != self.user_id or interaction.guild_id != self.guild.id or any(not self.feature.allowed(interaction, FIELDS[k].permission) for k in self.pending_refresh):
@@ -509,6 +562,8 @@ class Panel(discord.ui.LayoutView):
 
     def display(self, key, value):
         field = FIELDS[key]
+        if field.kind == 'duration':
+            return format_duration(value)
         if value is None:
             return '없음'
         if field.kind == 'role':
@@ -567,6 +622,11 @@ class Panel(discord.ui.LayoutView):
         box.add_item(discord.ui.TextDisplay('## 고죠봇 설정'))
         if self.closed:
             box.add_item(discord.ui.TextDisplay(self.status or '종료된 패널입니다.'))
+            if self.completed:
+                confirm = discord.ui.Button(label='확인', custom_id='settings-panel:confirm', style=discord.ButtonStyle.primary, disabled=self.busy)
+                close = discord.ui.Button(label='닫기', custom_id='settings-panel:close', style=discord.ButtonStyle.secondary, disabled=self.busy)
+                confirm.callback, close.callback = self.reopen, self.close_completed
+                box.add_item(discord.ui.ActionRow(confirm, close))
             if self.pending_refresh:
                 retry = discord.ui.Button(label='자동 반영 재시도', custom_id='settings-panel:retry', style=discord.ButtonStyle.primary, disabled=self.busy)
                 retry.callback = self.retry_refresh
@@ -627,7 +687,7 @@ class Panel(discord.ui.LayoutView):
                         await self.redraw(interaction)
                     box.add_item(discord.ui.ActionRow(self.button('◀ 이전', previous, disabled=self.page == 0), self.button(f'{self.page + 1}/{total}', previous, disabled=True), self.button('다음 ▶', following, disabled=self.page + 1 == total)))
                     box.add_item(self.reference_picker(key, adding=True))
-                elif field.kind == 'message':
+                elif field.kind in ('message', 'duration'):
                     async def edit(interaction, k=key):
                         if not self.feature.allowed(interaction, FIELDS[k].permission):
                             await interaction.response.send_message('변경 권한이 없습니다.', ephemeral=True)
@@ -651,6 +711,8 @@ class Panel(discord.ui.LayoutView):
                 box.add_item(discord.ui.TextDisplay(self.feature.info(self.guild.id)))
             if self.category == '인증':
                 box.add_item(discord.ui.TextDisplay('/인증에서 나이·성별을 선택하고 전송하면 공통 역할 3개와 선택 역할 2개를 지급합니다.\n환영 메시지의 {user}는 인증한 유저 멘션이며, 지정한 메인채팅방에 전송됩니다.'))
+            if self.category == '외활':
+                box.add_item(discord.ui.TextDisplay('시간.분으로 입력합니다. 4.30은 4시간 30분, 0.30은 30분입니다.\n활동시간만큼 활동하면 외활시간만큼 사용할 수 있습니다. 적용을 눌러 저장하세요.'))
             if self.category == '후원역할' and self.tab == 0 and self.base['_legacy_tiers']:
                 old = '\n'.join(f'{amount:,}원: <@&{role}>' for amount, role in self.base['_legacy_tiers'])
                 box.add_item(discord.ui.TextDisplay('**기존 다른 금액 단계**\n' + old[:700] + '\n금액별 역할을 변경·적용하면 기존 단계 전체를 위 5개 금액 설정으로 교체합니다.'))
@@ -704,6 +766,7 @@ class Panel(discord.ui.LayoutView):
             self.pending_refresh = changed
             self.status = f'설정은 저장됐습니다. 자동 반영을 완료하지 못했습니다. ({type(exc).__name__})'
         self.busy = False
+        self.completed = True
         self.build()
         try:
             await interaction.edit_original_response(view=self, allowed_mentions=discord.AllowedMentions.none())
@@ -731,7 +794,17 @@ class Panel(discord.ui.LayoutView):
         await interaction.edit_original_response(view=self, allowed_mentions=discord.AllowedMentions.none())
 
     async def on_timeout(self):
-        if self.busy or self.closed:
+        if self.busy:
+            return
+        if self.closed:
+            self.completed = False
+            self.pending_refresh.clear()
+            self.build()
+            if self.message:
+                try:
+                    await self.message.edit(view=self, allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    pass
             return
         self.closed = True
         self.draft = copy.deepcopy(self.base)

@@ -19,10 +19,11 @@ class TimeBalance:
     activity_seconds: float
     usable_seconds: float
     away_credit_seconds: float
+    ratio: float = ACTIVITY_TO_AWAY_RATIO
 
     @property
     def away_seconds(self):
-        return self.usable_seconds / ACTIVITY_TO_AWAY_RATIO + self.away_credit_seconds
+        return self.usable_seconds / self.ratio + self.away_credit_seconds
 
     @property
     def available_hours(self):
@@ -64,6 +65,12 @@ class AwayStore:
                     WHERE status IN ('pending','active');
             ''')
         self._migrate_credit_usage()
+        with self.db:
+            self.db.execute('CREATE TABLE IF NOT EXISTS away_ratios (guild_id INTEGER PRIMARY KEY, activity_seconds INTEGER NOT NULL DEFAULT 18000 CHECK(activity_seconds>0), away_seconds INTEGER NOT NULL DEFAULT 3600 CHECK(away_seconds>0))')
+            columns = {row[1] for row in self.db.execute('PRAGMA table_info(away_requests)')}
+            if 'activity_seconds_used' not in columns:
+                self.db.execute('ALTER TABLE away_requests ADD COLUMN activity_seconds_used REAL NOT NULL DEFAULT 0')
+                self.db.execute("UPDATE away_requests SET activity_seconds_used=MAX(0,hours*3600-credit_hours_used*3600-credit_seconds_used)*5 WHERE status IN ('active','ended')")
 
     def _migrate_credit_usage(self):
         with self.db:
@@ -122,13 +129,17 @@ class AwayStore:
         balance = self.balance(guild_id, user_id)
         return balance.available_hours, balance.activity_seconds
 
+    def ratio(self, guild_id):
+        row = self.db.execute('SELECT activity_seconds,away_seconds FROM away_ratios WHERE guild_id=?', (guild_id,)).fetchone()
+        return row[0] / row[1] if row else ACTIVITY_TO_AWAY_RATIO
+
     def balance(self, guild_id, user_id):
         key = guild_id, user_id
         row = self.db.execute('SELECT active_seconds FROM activity_totals WHERE guild_id=? AND user_id=?',
                               key).fetchone()
         seconds = row[0] if row else 0
         used, credits_used = self.db.execute(
-            """SELECT COALESCE(SUM(hours * 3600),0),
+            """SELECT COALESCE(SUM(activity_seconds_used),0),
                       COALESCE(SUM(credit_hours_used * 3600 + credit_seconds_used),0)
                FROM away_requests WHERE guild_id=? AND user_id=? AND status IN ('active','ended')""",
             key,
@@ -144,10 +155,10 @@ class AwayStore:
             'SELECT seconds FROM usable_activity_adjustments WHERE guild_id=? AND user_id=?',
             key,
         ).fetchone()
-        usable = seconds - (used - credits_used) * ACTIVITY_TO_AWAY_RATIO
+        usable = seconds - used
         return TimeBalance(seconds, usable + (activity_adjustment[0] if activity_adjustment else 0),
                            (credits[0] * 3600 if credits else 0)
-                           + (time_adjustment[0] if time_adjustment else 0) - credits_used)
+                           + (time_adjustment[0] if time_adjustment else 0) - credits_used, self.ratio(guild_id))
 
     def adjust_away_seconds(self, guild_id, user_id, seconds):
         if not seconds:
@@ -209,14 +220,16 @@ class AwayStore:
             if row is None or row['status'] != 'pending':
                 raise ValueError('이미 처리되었거나 없는 요청입니다.')
             credits = 0
+            activity_cost = 0
             if approve:
                 balance = self.balance(row['guild_id'], row['user_id'])
                 if row['hours'] > balance.available_hours:
                     raise ValueError('현재 외활 가능 시간이 부족합니다. 거절 처리해 주세요.')
                 credits = min(row['hours'] * 3600, max(0, balance.away_credit_seconds))
-            self.db.execute('UPDATE away_requests SET status=?,reviewer_id=?,started=?,ends=?,credit_seconds_used=?,dirty=1 WHERE id=?',
+                activity_cost = (row['hours'] * 3600 - credits) * balance.ratio
+            self.db.execute('UPDATE away_requests SET status=?,reviewer_id=?,started=?,ends=?,credit_seconds_used=?,activity_seconds_used=?,dirty=1 WHERE id=?',
                             ('active' if approve else 'rejected',reviewer_id,
-                             now if approve else None,now+row['hours']*3600 if approve else None,credits,request_id))
+                             now if approve else None,now+row['hours']*3600 if approve else None,credits,activity_cost,request_id))
         return self.get(request_id)
 
     def latest_request(self, guild_id, user_id):
