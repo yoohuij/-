@@ -12,6 +12,7 @@ LOG = logging.getLogger(__name__)
 def ensure_settings(database):
     with closing(database()) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS member_log_settings (guild_id INTEGER PRIMARY KEY, join_channel INTEGER, leave_channel INTEGER)')
+        db.execute('CREATE TABLE IF NOT EXISTS member_invite_counts (guild_id INTEGER NOT NULL, inviter_id INTEGER NOT NULL, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild_id,inviter_id))')
 
 
 def make_embed(member, joined, now, inviter=None, banner=None):
@@ -20,7 +21,7 @@ def make_embed(member, joined, now, inviter=None, banner=None):
     name = discord.utils.escape_markdown(member.display_name)
     description = f'{member.mention}\n{name} ({member.id})\n\n{label} : {discord.utils.format_dt(event_time, "F")}\n\n계정생성시각 : {discord.utils.format_dt(member.created_at, "F")} ({discord.utils.format_dt(member.created_at, "R")})'
     if joined:
-        description += f'\n\n초대유저 : {inviter or "확인 불가"}'
+        description += f'\n\n초대유저 : {inviter or "#n/0"}'
     embed = discord.Embed(description=description, colour=discord.Colour.blue() if joined else discord.Colour.red(), timestamp=now)
     embed.set_thumbnail(url=str(member.display_avatar.url))
     if banner:
@@ -117,7 +118,11 @@ class MemberLogs:
                 return None
             changes = [(uses - previous[code][0], uid) for code, (uses, uid) in current.items() if code in previous and uses > previous[code][0]]
             if len(changes) == 1 and changes[0][0] == 1 and changes[0][1]:
-                return f'<@{changes[0][1]}>'
+                inviter_id = changes[0][1]
+                with closing(self.database()) as db, db:
+                    db.execute('INSERT INTO member_invite_counts VALUES (?,?,1) ON CONFLICT(guild_id,inviter_id) DO UPDATE SET total=total+1', (guild.id, inviter_id))
+                    total = db.execute('SELECT total FROM member_invite_counts WHERE guild_id=? AND inviter_id=?', (guild.id, inviter_id)).fetchone()[0]
+                return f'<@{inviter_id}> ({total}번째 초대)'
         return None
 
     async def send(self, member, joined):
@@ -180,3 +185,4 @@ def install(bot, database, panel_feature):
                 await log_event()
         setattr(bot, event, wrapped)
     return feature
+
