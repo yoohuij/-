@@ -129,20 +129,6 @@ def install(bot, ns):
 
     bot.tree.add_command(permits)
 
-    @bot.tree.command(name='정보', description='·')
-    @app_commands.guild_only()
-    async def info(interaction: discord.Interaction):
-        if not await authorize(interaction, public=True):
-            return
-        bot.activity_tracker.reconcile()
-        balance = bot.away.store.balance(interaction.guild_id, interaction.user.id)
-        category = bot.profile_store.category(interaction.guild_id, interaction.user.roles)
-        embed = discord.Embed(title=interaction.user.display_name, colour=discord.Colour.blurple())
-        embed.set_thumbnail(url=interaction.user.display_avatar.url)
-        embed.add_field(name='분류', value=category)
-        embed.add_field(name='활동시간', value=format_activity_time(balance.activity_seconds))
-        embed.add_field(name='사용 가능 활동시간', value=format_activity_time(balance.usable_seconds))
-        embed.add_field(name='외활 가능 시간', value=format_activity_time(balance.available_seconds))
-        embed.add_field(name='외활권', value='O' if bot.profile_store.permit(interaction.guild_id, interaction.user.id) else 'X')
-        await interaction.response.send_message(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    from profile_card import register as register_profile
+    register_profile(bot)
 
