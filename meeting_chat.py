@@ -1,6 +1,7 @@
 pass
 import asyncio
 import uuid
+import json
 from contextlib import closing
 import discord
 from discord import app_commands
@@ -17,6 +18,7 @@ class MeetingChat:
         db = self.database()
         db.execute("CREATE TABLE IF NOT EXISTS meeting_chat (guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS meeting_chat_rotation (guild_id INTEGER PRIMARY KEY, old_id INTEGER NOT NULL, new_id INTEGER, phase TEXT NOT NULL, marker TEXT NOT NULL, name TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS meeting_chat_permissions (guild_id INTEGER PRIMARY KEY, permissions TEXT NOT NULL)")
         db.commit()
         return db
 
@@ -32,6 +34,7 @@ class MeetingChat:
         with closing(self.connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO meeting_chat VALUES (?,?)", (guild_id, channel_id))
             db.execute("DELETE FROM meeting_chat_rotation WHERE guild_id=?", (guild_id,))
+            db.execute("DELETE FROM meeting_chat_permissions WHERE guild_id=?", (guild_id,))
 
     async def validate(self, guild, channel_id, settings):
         if channel_id in (settings.notice_channel_id, settings.reason_channel_id, settings.log_channel_id):
@@ -86,8 +89,43 @@ class MeetingChat:
         with closing(self.connect()) as db, db:
             db.execute("DELETE FROM meeting_chat_rotation WHERE guild_id=?", (guild_id,))
 
+    async def open(self, guild, settings):
+        state = self.rotation(guild.id)
+        if state and state["phase"] != "done":
+            raise ValueError("채팅방 교체가 미완료입니다. 먼저 회의 종료를 다시 실행해 주세요.")
+        cid = self.channel_id(guild.id)
+        if cid is not None:
+            async with asyncio.timeout(60):
+                channel = await self.validate(guild, cid, settings)
+                overwrites = channel.overwrites
+                with closing(self.connect()) as db:
+                    row = db.execute("SELECT permissions FROM meeting_chat_permissions WHERE guild_id=?", (guild.id,)).fetchone()
+                saved = json.loads(row[0]) if row else None
+                flags = ("send_messages", "send_messages_in_threads", "create_public_threads", "create_private_threads")
+                overwrites.setdefault(guild.default_role, discord.PermissionOverwrite())
+                for target, overwrite in overwrites.items():
+                    if target.id == guild.me.id:
+                        continue
+                    values = saved.get(str(target.id)) if saved is not None else None
+                    for flag in flags:
+                        if saved is not None:
+                            setattr(overwrite, flag, values.get(flag) if values else None)
+                        elif getattr(overwrite, flag) is False:
+                            setattr(overwrite, flag, None)
+                overwrites[guild.default_role].send_messages = True
+                await channel.edit(overwrites=overwrites, reason="회의 시작: 채팅 잠금 해제")
+        self.begin(guild.id)
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM meeting_chat_permissions WHERE guild_id=?", (guild.id,))
+
     async def lock_channel(self, channel):
         overwrites = channel.overwrites
+        flags = ("send_messages", "send_messages_in_threads", "create_public_threads", "create_private_threads")
+        saved = {str(target.id): {flag: getattr(overwrite, flag) for flag in flags}
+                 for target, overwrite in overwrites.items() if target.id != channel.guild.me.id}
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR IGNORE INTO meeting_chat_permissions VALUES (?,?)",
+                       (channel.guild.id, json.dumps(saved)))
         overwrites.setdefault(channel.guild.default_role, discord.PermissionOverwrite())
         for target, overwrite in overwrites.items():
             if target.id != channel.guild.me.id:
@@ -169,6 +207,6 @@ def install(bot, database, owner_check, settings_getter):
                 await interaction.followup.send(f"지정 실패: {exc}", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
                 return
         await interaction.followup.send(
-            f"{방.mention}을 지정했습니다. 회의 종료 시 이름·설정을 복사한 새 방으로 교체하고 잠급니다. 기존 방의 메시지·고정 메시지·스레드는 모두 삭제되며 복구할 수 없습니다. 채널 ID와 링크가 변경됩니다. 다음 회의에 자동으로 잠금 해제하지 않습니다.",
+            f"{방.mention}을 지정했습니다. 회의 종료 시 이름·설정을 복사한 새 방으로 교체하고 잠급니다. 기존 방의 메시지·고정 메시지·스레드는 모두 삭제되며 복구할 수 없습니다. 채널 ID와 링크가 변경됩니다. 다음 회의 시작 시 자동으로 잠금을 해제합니다.",
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
     return feature

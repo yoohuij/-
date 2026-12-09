@@ -1900,12 +1900,6 @@ async def process_meeting_state(interaction: discord.Interaction, starting: bool
     if (starting and phase == "active") or (not starting and phase != "active"):
         await interaction.followup.send("이미 회의 중입니다." if starting else "진행 중인 회의가 없습니다.", ephemeral=True)
         return
-    if starting:
-        try:
-            meeting_chat_feature.begin(guild_id)
-        except ValueError as exc:
-            await interaction.followup.send(str(exc), ephemeral=True)
-            return
     settings = get_meeting_settings(guild_id)
     if starting and (settings.meeting_channel_id is None or settings.log_channel_id is None):
         await interaction.followup.send("먼저 회의방과 로그방을 등록해 주세요.", ephemeral=True)
@@ -1917,6 +1911,13 @@ async def process_meeting_state(interaction: discord.Interaction, starting: bool
         if not isinstance(channel, discord.TextChannel):
             await interaction.followup.send("공지방을 먼저 등록해 주세요.", ephemeral=True)
             return
+        if starting:
+            try:
+                await meeting_chat_feature.open(interaction.guild, settings)
+            except (ValueError, discord.HTTPException, asyncio.TimeoutError) as exc:
+                logging.getLogger(__name__).exception("회의채팅 잠금 해제 실패")
+                await interaction.followup.send(f"회의채팅방 잠금을 해제하지 못해 시작을 중단했습니다: {exc}", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                return
         missing_ids = []
         if not starting:
             meeting_channel = interaction.guild.get_channel(settings.meeting_channel_id)
