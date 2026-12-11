@@ -1448,7 +1448,7 @@ async def send_notice(interaction: discord.Interaction, 내용: str) -> None:
         else:
             failed_members.append(member)
         
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.25)
 
     failed_count = len(failed_members)
     mention_pages = make_mention_pages(failed_members)
@@ -2538,4 +2538,3 @@ if __name__ == "__main__":
         asyncio.run(run_bot(token))
     except KeyboardInterrupt:
         pass
-

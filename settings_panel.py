@@ -12,6 +12,29 @@ from discord import app_commands
 
 
 LOG = logging.getLogger(__name__)
+async def acknowledge(interaction):
+    if interaction.response.is_done():
+        return True
+    try:
+        await interaction.response.defer(ephemeral=True)
+        return True
+    except discord.NotFound as exc:
+        if exc.code != 10062:
+            raise
+        LOG.warning('설정패널 요청 만료: 다시 실행해 주세요.')
+        return False
+
+
+async def private_reply(interaction, content, **kwargs):
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(content, **kwargs)
+        else:
+            await interaction.response.send_message(content, **kwargs)
+    except discord.HTTPException:
+        LOG.warning('설정패널 안내 전송 실패: 요청이 만료되었거나 연결되지 않습니다.')
+
+
 BACKUP_BRANCH = 'backup/settings-panel-before-2026-12-04'
 REPLACED = (
     '회의방등록', '로그방등록', '공지방등록', '사유방등록', '회의채팅방지정',
@@ -388,7 +411,7 @@ class PanelFeature:
         if changed & {'categories', 'special', 'end', 'exempt_users', 'exempt_roles'}:
             for target in (self.bot.guilds if 'exempt_users' in changed else [guild]):
                 category.queue(target)
-        if changed & {'categories', 'special', 'end', 'exempt_users', 'exempt_roles', 'nickname_exclusions', 'nickname_auto'}:
+        if changed & {'categories', 'special', 'end', 'exempt_users', 'exempt_roles', 'nickname_exclusions', 'nickname_auto', 'profile_0', 'profile_1'}:
             for target in (self.bot.guilds if 'exempt_users' in changed else [guild]):
                 if self.ns['nickname_auto_enabled'](target.id):
                     try:
@@ -427,22 +450,25 @@ class TextModal(discord.ui.Modal):
         self.add_item(self.input)
 
     async def on_submit(self, interaction):
+        if not await acknowledge(interaction):
+            return
         async with self.panel.operation_lock:
             await self.submit(interaction)
 
     async def submit(self, interaction):
         panel = self.panel
-        if not await panel.authorize(interaction) or panel.revision != self.revision:
-            if not interaction.response.is_done():
-                await interaction.response.send_message('화면이 변경됐습니다. 입력창을 다시 열어 주세요.', ephemeral=True)
+        if not await panel.authorize(interaction):
+            return
+        if panel.revision != self.revision:
+            await private_reply(interaction, '화면이 변경됐습니다. 입력창을 다시 열어 주세요.', ephemeral=True)
             return
         if not panel.feature.allowed(interaction, FIELDS[self.key].permission):
-            await interaction.response.send_message('설정 변경 권한이 없습니다.', ephemeral=True)
+            await private_reply(interaction, '설정 변경 권한이 없습니다.', ephemeral=True)
             return
         try:
             value = parse_duration(self.input.value) if FIELDS[self.key].kind == 'duration' else self.input.value.strip() or None
         except ValueError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await private_reply(interaction, str(exc), ephemeral=True)
             return
         panel.draft[self.key] = value
         panel.revision += 1
@@ -451,7 +477,7 @@ class TextModal(discord.ui.Modal):
     async def on_error(self, interaction, error):
         LOG.error('설정 입력창 오류', exc_info=error)
         if not interaction.response.is_done():
-            await interaction.response.send_message('입력 내용을 반영하지 못했습니다. 패널을 다시 열어 주세요.', ephemeral=True)
+            await private_reply(interaction, '입력 내용을 반영하지 못했습니다. 패널을 다시 열어 주세요.', ephemeral=True)
 
 
 class Panel(discord.ui.LayoutView):
@@ -468,6 +494,7 @@ class Panel(discord.ui.LayoutView):
         self.completed = False
         self.message = None
         self.operation_lock = asyncio.Lock()
+        self.modal_buttons = set()
         self.status = ''
         self.pending_refresh = set()
         self.build()
@@ -477,14 +504,17 @@ class Panel(discord.ui.LayoutView):
 
     async def authorize(self, interaction):
         if interaction.user.id != self.user_id or interaction.guild_id != self.guild.id or not self.feature.allowed(interaction, 'manager'):
-            await interaction.response.send_message('이 패널을 사용할 권한이 없습니다.', ephemeral=True)
+            await private_reply(interaction, '이 패널을 사용할 권한이 없습니다.', ephemeral=True)
             return False
         if self.closed or self.busy:
-            await interaction.response.send_message('닫혔거나 적용 중인 패널입니다. /설정패널로 다시 열어 주세요.', ephemeral=True)
+            await private_reply(interaction, '닫혔거나 적용 중인 패널입니다. /설정패널로 다시 열어 주세요.', ephemeral=True)
             return False
         return True
 
     async def interaction_check(self, interaction):
+        if (interaction.data or {}).get('custom_id') not in self.modal_buttons:
+            if not await acknowledge(interaction):
+                return False
         if (interaction.data or {}).get('custom_id') in ('settings-panel:confirm', 'settings-panel:close'):
             return await self.completion_authorized(interaction)
         if self.closed and self.pending_refresh and (interaction.data or {}).get('custom_id') == 'settings-panel:retry':
@@ -493,20 +523,22 @@ class Panel(discord.ui.LayoutView):
 
     async def completion_authorized(self, interaction):
         if not self.completed or not self.closed or self.busy or interaction.user.id != self.user_id or interaction.guild_id != self.guild.id:
-            await interaction.response.send_message('이 완료 화면을 사용할 수 없습니다.', ephemeral=True)
+            await private_reply(interaction, '이 완료 화면을 사용할 수 없습니다.', ephemeral=True)
             return False
         return True
 
     async def reopen(self, interaction):
+        if not await acknowledge(interaction):
+            return
         async with self.operation_lock:
             if not await self.completion_authorized(interaction):
                 return
             if not self.feature.allowed(interaction, 'manager'):
-                await interaction.response.send_message('설정패널을 열 권한이 없습니다.', ephemeral=True)
+                await private_reply(interaction, '설정패널을 열 권한이 없습니다.', ephemeral=True)
                 return
             panel = Panel(self.feature, interaction)
             panel.message = self.message or interaction.message
-            await interaction.response.edit_message(view=panel, allowed_mentions=discord.AllowedMentions.none())
+            await interaction.edit_original_response(view=panel, allowed_mentions=discord.AllowedMentions.none())
             self.completed = False
             self.stop()
 
@@ -522,19 +554,27 @@ class Panel(discord.ui.LayoutView):
 
     async def retry_authorized(self, interaction):
         if self.busy or interaction.user.id != self.user_id or interaction.guild_id != self.guild.id or any(not self.feature.allowed(interaction, FIELDS[k].permission) for k in self.pending_refresh):
-            await interaction.response.send_message('적용 중이거나 재시도 권한이 없습니다.', ephemeral=True)
+            await private_reply(interaction, '적용 중이거나 재시도 권한이 없습니다.', ephemeral=True)
             return False
         return True
 
-    def button(self, label, callback, *, style=discord.ButtonStyle.secondary, disabled=False):
+    def button(self, label, callback, *, style=discord.ButtonStyle.secondary, disabled=False, modal=False):
         item = discord.ui.Button(label=label, style=style, disabled=disabled)
+        if modal:
+            self.modal_buttons.add(item.custom_id)
         revision = self.revision
         async def run(interaction):
+            if modal:
+                if self.operation_lock.locked():
+                    await private_reply(interaction, '처리 중입니다. 잠시 후 다시 눌러 주세요.', ephemeral=True)
+                    return
+            elif not await acknowledge(interaction):
+                return
             async with self.operation_lock:
                 if not await self.authorize(interaction):
                     return
                 if revision != self.revision:
-                    await interaction.response.send_message('화면이 갱신됐습니다. 현재 버튼을 다시 눌러 주세요.', ephemeral=True)
+                    await private_reply(interaction, '화면이 갱신됐습니다. 현재 버튼을 다시 눌러 주세요.', ephemeral=True)
                     return
                 await callback(interaction)
         item.callback = run
@@ -543,19 +583,23 @@ class Panel(discord.ui.LayoutView):
     def menu(self, item, callback):
         revision = self.revision
         async def run(interaction):
+            if not await acknowledge(interaction):
+                return
             async with self.operation_lock:
                 if not await self.authorize(interaction):
                     return
                 if revision != self.revision:
-                    await interaction.response.send_message('화면이 갱신됐습니다. 다시 선택해 주세요.', ephemeral=True)
+                    await private_reply(interaction, '화면이 갱신됐습니다. 다시 선택해 주세요.', ephemeral=True)
                     return
                 await callback(interaction, item)
         item.callback = run
         return discord.ui.ActionRow(item)
 
     async def redraw(self, interaction):
+        if not await acknowledge(interaction):
+            return
         self.build()
-        await interaction.response.edit_message(view=self, allowed_mentions=discord.AllowedMentions.none())
+        await interaction.edit_original_response(view=self, allowed_mentions=discord.AllowedMentions.none())
 
     def available_pages(self):
         return [(label, keys) for label, keys in PAGES[self.category] if any(self.access[k] for k in keys)]
@@ -597,7 +641,7 @@ class Panel(discord.ui.LayoutView):
             item = discord.ui.ChannelSelect(channel_types=kinds, default_values=defaults, **opts)
         async def selected(interaction, select):
             if not self.feature.allowed(interaction, field.permission):
-                await interaction.response.send_message('변경 권한이 없습니다.', ephemeral=True)
+                await private_reply(interaction, '변경 권한이 없습니다.', ephemeral=True)
                 return
             values = [v.id for v in select.values]
             try:
@@ -606,7 +650,7 @@ class Panel(discord.ui.LayoutView):
                         raise ValueError('봇 계정은 등록할 수 없습니다.')
                     self.feature.validate_reference(self.guild, key, obj.id)
             except ValueError as exc:
-                await interaction.response.send_message(str(exc), ephemeral=True)
+                await private_reply(interaction, str(exc), ephemeral=True)
                 return
             if adding:
                 self.draft[key] = sorted(set(self.draft[key]) | set(values))
@@ -618,6 +662,7 @@ class Panel(discord.ui.LayoutView):
 
     def build(self):
         self.clear_items()
+        self.modal_buttons.clear()
         box = discord.ui.Container(accent_colour=discord.Colour.blurple())
         box.add_item(discord.ui.TextDisplay('## 고죠봇 설정'))
         if self.closed:
@@ -669,7 +714,7 @@ class Panel(discord.ui.LayoutView):
                     for index, uid in enumerate(ids[self.page * PAGE_SIZE:(self.page + 1) * PAGE_SIZE], self.page * PAGE_SIZE + 1):
                         async def remove(interaction, k=key, target=uid):
                             if not self.feature.allowed(interaction, FIELDS[k].permission):
-                                await interaction.response.send_message('변경 권한이 없습니다.', ephemeral=True)
+                                await private_reply(interaction, '변경 권한이 없습니다.', ephemeral=True)
                                 return
                             self.draft[k] = [v for v in self.draft[k] if v != target]
                             self.revision += 1
@@ -690,10 +735,10 @@ class Panel(discord.ui.LayoutView):
                 elif field.kind in ('message', 'duration'):
                     async def edit(interaction, k=key):
                         if not self.feature.allowed(interaction, FIELDS[k].permission):
-                            await interaction.response.send_message('변경 권한이 없습니다.', ephemeral=True)
+                            await private_reply(interaction, '변경 권한이 없습니다.', ephemeral=True)
                             return
                         await interaction.response.send_modal(TextModal(self, k))
-                    box.add_item(discord.ui.Section(discord.ui.TextDisplay(self.display(key, value)), accessory=self.button('수정', edit)))
+                    box.add_item(discord.ui.Section(discord.ui.TextDisplay(self.display(key, value)), accessory=self.button('수정', edit, modal=True)))
                     if key == 'welcome' and value:
                         preview = render_verification_welcome(value, self.user_id)
                         box.add_item(discord.ui.TextDisplay('**미리보기 · 본인 기준**\n' + preview[:650]))
@@ -734,7 +779,8 @@ class Panel(discord.ui.LayoutView):
         self.stop()
 
     async def apply_changes(self, interaction, refresh_only=False):
-        await interaction.response.defer(ephemeral=True)
+        if not await acknowledge(interaction):
+            return
         self.busy = True
         try:
             async with asyncio.timeout(120):
@@ -776,8 +822,9 @@ class Panel(discord.ui.LayoutView):
     async def retry_refresh(self, interaction):
         if not await self.retry_authorized(interaction):
             return
+        if not await acknowledge(interaction):
+            return
         self.busy = True
-        await interaction.response.defer(ephemeral=True)
         changed = set(self.pending_refresh)
         try:
             async with asyncio.timeout(600):
@@ -817,12 +864,12 @@ class Panel(discord.ui.LayoutView):
                 pass
 
     async def on_error(self, interaction, error, item):
+        if isinstance(error, discord.NotFound) and error.code == 10062:
+            LOG.warning('설정패널 요청 만료: /설정패널로 다시 열어 주세요.')
+            return
         LOG.error('설정 패널 오류', exc_info=error)
         self.busy = False
-        if not interaction.response.is_done():
-            await interaction.response.send_message('처리하지 못했습니다. 패널을 다시 열어 확인해 주세요.', ephemeral=True)
-        else:
-            await interaction.followup.send('처리하지 못했습니다. 패널을 다시 열어 저장 상태를 확인해 주세요.', ephemeral=True)
+        await private_reply(interaction, '처리하지 못했습니다. 패널을 다시 열어 저장 상태를 확인해 주세요.', ephemeral=True)
 
 
 def install(bot, ns):
@@ -831,10 +878,11 @@ def install(bot, ns):
     @bot.tree.command(name='설정패널', description='·')
     @app_commands.guild_only()
     async def open_panel(interaction: discord.Interaction):
-        if not feature.allowed(interaction, 'manager'):
-            await interaction.response.send_message('봇 소유자·서버 소유자·등록된 관리자만 사용할 수 있습니다.', ephemeral=True)
+        if not await acknowledge(interaction):
             return
-        await interaction.response.defer(ephemeral=True)
+        if not feature.allowed(interaction, 'manager'):
+            await private_reply(interaction, '봇 소유자·서버 소유자·등록된 관리자만 사용할 수 있습니다.', ephemeral=True)
+            return
         feature.initialize()
         panel = Panel(feature, interaction)
         panel.message = await interaction.followup.send(view=panel, ephemeral=True, wait=True, allowed_mentions=discord.AllowedMentions.none())
@@ -846,4 +894,3 @@ def install(bot, ns):
     import member_logs
     feature.member_logs = member_logs.install(bot, ns['database'], feature)
     return feature
-
