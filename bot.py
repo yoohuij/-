@@ -2105,6 +2105,15 @@ def nickname_auto_enabled(guild_id):
         return db.execute("SELECT 1 FROM nickname_auto WHERE guild_id=?", (guild_id,)).fetchone() is not None
 
 
+def automatic_nickname_exempt(member):
+    guild_id = member.guild.id
+    return (
+        bot.profile_store.has_role_category(guild_id, member.roles, ('서버장', '총관리자'))
+        or member.id in get_notice_exemptions(guild_id)
+        or any(role.id in get_exemption_roles(guild_id) for role in member.roles)
+    )
+
+
 async def run_nickname_updates(guild):
     import logging
     pending = nickname_pending.setdefault(guild.id, set())
@@ -2123,7 +2132,7 @@ async def run_nickname_updates(guild):
                         counts["실패"] += 1
                         continue
                 me = guild.me
-                if member.id in get_notice_exemptions(guild.id) or any(r.id in get_exemption_roles(guild.id) for r in member.roles):
+                if automatic_nickname_exempt(member):
                     counts["예외 제외"] += 1
                     continue
                 if (me is None or member.bot or member.id == guild.owner_id
@@ -2379,7 +2388,7 @@ async def apply_role_nicknames(interaction: discord.Interaction):
             if time.monotonic() - started > 660:
                 break
             processed += 1
-            if member.id in get_notice_exemptions(guild.id) or any(r.id in get_exemption_roles(guild.id) for r in member.roles):
+            if automatic_nickname_exempt(member):
                 counts["예외 제외"] += 1
                 continue
             if member.bot or member.id == guild.owner_id or member.top_role >= me.top_role:
