@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from contextlib import nullcontext
 
 PERIODS = (1, 7, 14)
 DAY = 86400
@@ -30,7 +31,7 @@ class ActivityStats:
             ''')
 
     def _add(self, totals, buckets):
-        with self.db:
+        with (nullcontext() if self.db.in_transaction else self.db):
             self.db.executemany('''
                 INSERT INTO profile_activity_totals VALUES (?, ?, ?, ?)
                 ON CONFLICT (guild_id, user_id) DO UPDATE SET
@@ -61,7 +62,7 @@ class ActivityStats:
         )
 
     def prune(self, now):
-        with self.db:
+        with (nullcontext() if self.db.in_transaction else self.db):
             self.db.execute('DELETE FROM profile_activity_minutes WHERE minute < ?',
                             (int((now - max(PERIODS) * DAY) // BUCKET),))
 
@@ -82,5 +83,3 @@ class ActivityStats:
                     recent_messages[index] += count
                     recent_voice[index] += duration
         return ActivitySummary(messages, seconds, tuple(recent_messages), tuple(recent_voice))
-
-

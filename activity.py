@@ -1,3 +1,7 @@
+import asyncio
+import copy
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import logging
 import os
 import sqlite3
@@ -39,7 +43,7 @@ class ActivityStore:
         self.db.commit()
 
     def add(self, key, seconds):
-        with self.db:
+        with (nullcontext() if self.db.in_transaction else self.db):
             self.db.execute('''INSERT INTO activity_totals VALUES (?, ?, ?)
                 ON CONFLICT(guild_id,user_id) DO UPDATE SET
                 active_seconds=active_seconds+excluded.active_seconds''',
@@ -105,6 +109,11 @@ class ActivityTracker:
         self.voice_stamp = None
         self.next_prune = 0
         self.online = False
+        self.database = database
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='activity-db')
+        self.writer_store = None
+        self.writer_stats = None
+        self.closed = False
 
     def snapshot(self):
         result = {}
@@ -127,61 +136,94 @@ class ActivityTracker:
                         voice_members.add(key)
         return result, voice_members
 
-    def record_voice(self, now, members):
-        wall_time = time.time()
-        if self.voice_stamp is not None:
-            self.stats.voice(self.voice_members, wall_time, now - self.voice_stamp)
-        self.voice_stamp = now
-        self.voice_members = members
-        if wall_time >= self.next_prune:
-            self.stats.prune(wall_time)
-            self.next_prune = wall_time + DAY
+    def process(self, now, wall_time, current, voice_members, message=None, disconnect=False):
+        if self.writer_store is None:
+            self.writer_store = ActivityStore(connection=self.database())
+            self.writer_stats = ActivityStats(self.writer_store.db)
+            self.clock.store = self.writer_store
+        db = self.writer_store.db
+        sessions = copy.deepcopy(self.clock.sessions)
+        previous = self.voice_stamp, self.voice_members, self.next_prune
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            if message is not None:
+                key, at = message
+                self.writer_stats.message(key, at)
+            if current is not None or disconnect:
+                if message is None or disconnect:
+                    if self.voice_stamp is not None:
+                        self.writer_stats.voice(self.voice_members, wall_time, now - self.voice_stamp)
+                    self.voice_stamp = None if disconnect else now
+                    self.voice_members = voice_members
+                    if wall_time >= self.next_prune:
+                        self.writer_stats.prune(wall_time)
+                        self.next_prune = wall_time + DAY
+                if disconnect:
+                    self.clock.interrupt(now)
+                else:
+                    for key in list(self.clock.sessions):
+                        if key not in current:
+                            self.clock.leave(key, now)
+                    for key, active in current.items():
+                        self.clock.update(key, now, active, message=message is not None and key == message[0])
+            db.commit()
+        except BaseException:
+            db.rollback()
+            self.clock.sessions = sessions
+            self.voice_stamp, self.voice_members, self.next_prune = previous
+            raise
 
-    def reconcile(self, message_key=None):
+    async def submit(self, current, voice_members, message=None, disconnect=False):
+        if self.closed:
+            return
+        future = asyncio.get_running_loop().run_in_executor(
+            self.executor, self.process, time.monotonic(), time.time(),
+            current, voice_members, message, disconnect)
+        await asyncio.shield(future)
+
+    async def reconcile(self, message_key=None):
         if not self.online:
             return
-        now = time.monotonic()
         current, voice_members = self.snapshot()
-        if message_key is None:
-            self.record_voice(now, voice_members)
-        for key in list(self.clock.sessions):
-            if key not in current:
-                self.clock.leave(key, now)
-        for key, active in current.items():
-            self.clock.update(key, now, active, message=key == message_key)
+        await self.submit(current, voice_members)
 
     async def ready(self):
         self.online = True
-        self.reconcile()
+        await self.reconcile()
         if not self.tick.is_running():
             self.tick.start()
 
-    def disconnect(self):
+    async def disconnect(self):
         self.online = False
-        now = time.monotonic()
-        if self.voice_stamp is not None:
-            self.record_voice(now, set())
-            self.voice_stamp = None
-        self.clock.interrupt(now)
+        await self.submit(None, set(), disconnect=True)
 
     @tasks.loop(seconds=10)
     async def tick(self):
-        self.reconcile()
+        await self.reconcile()
 
     @tick.error
     async def tick_error(self, error):
-        self.disconnect()
-        LOG.error('Ȱ�� ���� �ߴ�: ����Ҹ� Ȯ���ϰ� ������ϼ���.', exc_info=error)
+        self.online = False
+        LOG.error('활동 저장 실패: 저장소 상태를 확인해 주세요.', exc_info=error)
 
-    def message(self, message):
+    async def message(self, message):
         if message.guild and not message.author.bot and not message.webhook_id:
             key = message.guild.id, message.author.id
-            self.stats.message(key, message.created_at.timestamp())
-            self.reconcile(key)
+            current, voice_members = self.snapshot() if self.online else (None, set())
+            await self.submit(current, voice_members, (key, message.created_at.timestamp()))
 
-    def close(self):
+    def close_writer(self):
+        if self.writer_store is not None:
+            self.writer_store.db.close()
+
+    async def close(self):
+        if self.closed:
+            return
         self.tick.cancel()
-        self.disconnect()
-        self.store.db.close()
-
-
+        try:
+            await self.disconnect()
+        finally:
+            self.closed = True
+            await asyncio.get_running_loop().run_in_executor(self.executor, self.close_writer)
+            self.executor.shutdown(wait=False)
+            self.store.db.close()

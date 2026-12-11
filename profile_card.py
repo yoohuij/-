@@ -146,7 +146,7 @@ def register(bot):
         target = target_for(interaction,유저)
         try:
             member = await interaction.guild.fetch_member(target.id)
-            bot.activity_tracker.reconcile()
+            await bot.activity_tracker.reconcile()
             db = bot.profile_store
             category = db.category(interaction.guild_id,member.roles)
             balance = bot.away.store.balance(interaction.guild_id,member.id)
@@ -170,5 +170,3 @@ def register(bot):
             await interaction.response.send_message('정보 조회는 5초에 한 번 사용할 수 있습니다.',ephemeral=True)
         else:
             raise error
-
-

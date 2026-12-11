@@ -536,13 +536,21 @@ class Panel(discord.ui.LayoutView):
             if not self.feature.allowed(interaction, 'manager'):
                 await private_reply(interaction, '설정패널을 열 권한이 없습니다.', ephemeral=True)
                 return
-            panel = Panel(self.feature, interaction)
-            panel.message = self.message or interaction.message
-            await interaction.edit_original_response(view=panel, allowed_mentions=discord.AllowedMentions.none())
+            self.access = {k: self.feature.allowed(interaction, f.permission) for k, f in FIELDS.items()}
+            self.base = self.feature.store.read(self.guild.id)
+            self.draft = copy.deepcopy(self.base)
+            self.category = None
+            self.tab = self.page = 0
+            self.revision += 1
+            self.closed = False
             self.completed = False
-            self.stop()
+            self.pending_refresh.clear()
+            self.status = ''
+            await self.redraw(interaction)
 
     async def close_completed(self, interaction):
+        if not await acknowledge(interaction):
+            return
         async with self.operation_lock:
             if not await self.completion_authorized(interaction):
                 return

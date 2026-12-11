@@ -318,7 +318,7 @@ class AwayFeature:
     async def request(self, interaction, hours):
         await interaction.response.defer(ephemeral=True)
         async with self.lock:
-            self.bot.activity_tracker.reconcile()
+            await self.bot.activity_tracker.reconcile()
             try:
                 row = self.store.request(interaction.id,interaction.guild_id,interaction.user.id,hours)
             except ValueError as error:
@@ -342,7 +342,7 @@ class AwayFeature:
             try:
                 if not rows:
                     raise ValueError('요청을 찾을 수 없습니다.')
-                self.bot.activity_tracker.reconcile()
+                await self.bot.activity_tracker.reconcile()
                 row = self.store.decide(rows[0]['id'],interaction.user.id,approve,time.time())
             except ValueError as error:
                 await interaction.followup.send(str(error),ephemeral=True)
@@ -487,5 +487,3 @@ def register(bot):
         await interaction.response.send_message(
             embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
         )
-
-

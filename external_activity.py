@@ -72,7 +72,7 @@ def install(bot, ns):
             closed = True
             if bot.away is not None:
                 bot.away.close()
-            bot.activity_tracker.close()
+            await bot.activity_tracker.close()
         await original_close()
 
     bot.close = close
@@ -86,7 +86,7 @@ def install(bot, ns):
         if not await authorize(interaction):
             return
         await interaction.response.defer(ephemeral=True)
-        bot.activity_tracker.reconcile()
+        await bot.activity_tracker.reconcile()
         try:
             seconds = bot.away.store.adjust_away_seconds(interaction.guild_id, 유저.id, 수치 * 단위.value)
             result = f'{유저.mention} 외활 가능 시간: {format_activity_time(seconds)}'
@@ -101,7 +101,7 @@ def install(bot, ns):
         if not await authorize(interaction):
             return
         await interaction.response.defer(ephemeral=True)
-        bot.activity_tracker.reconcile()
+        await bot.activity_tracker.reconcile()
         try:
             balance = bot.away.store.adjust_activity_seconds(interaction.guild_id, 유저.id, 수치 * 단위.value)
             result = f'{유저.mention} 사용 가능 활동시간: {format_activity_time(balance.usable_seconds)} · 외활 가능: {format_activity_time(balance.available_seconds)}'
@@ -131,4 +131,3 @@ def install(bot, ns):
 
     from profile_card import register as register_profile
     register_profile(bot)
-
