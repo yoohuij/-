@@ -9,6 +9,27 @@ from discord import app_commands
 LOG = logging.getLogger(__name__)
 
 
+LOG_CATEGORY = '╭──・⋆・🚪・입퇴장로그・⋆・──╮'
+LOG_CHANNELS = ('╭『📥』ㆍ입장로그', '╰『📤』ㆍ퇴장로그')
+
+
+def is_log_name(name):
+    return any(word in name for word in ('입장로그', '퇴장로그', '입퇴장로그'))
+
+
+def exclude_logs(data):
+    """Filter both current snapshots and older snapshots before reconciliation."""
+    removed = {c['id'] for c in data['channels'] if is_log_name(c['name'])}
+    data['channels'] = [c for c in data['channels'] if c['id'] not in removed]
+    for c in data['channels']:
+        if c.get('category') in removed:
+            c['category'] = None
+    settings = data.get('settings', {})
+    settings.pop('member_log_settings', None)
+    settings.get('__database__', {}).get('tables', {}).pop('member_log_settings', None)
+    data.pop('panel_names', None)
+
+
 def ensure_settings(database):
     with closing(database()) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS member_log_settings (guild_id INTEGER PRIMARY KEY, join_channel INTEGER, leave_channel INTEGER)')
@@ -44,28 +65,36 @@ class MemberLogs:
             row = db.execute('SELECT join_channel,leave_channel FROM member_log_settings WHERE guild_id=?', (guild_id,)).fetchone()
         return row or (None, None)
 
-    async def create_channels(self, guild):
+    async def create_channels(self, guild, *, fresh=False, previous_logs=()):
         async with self.setup_locks.setdefault(guild.id, asyncio.Lock()):
             if not guild.me.guild_permissions.manage_channels:
                 raise ValueError('봇의 채널 관리 권한이 필요합니다.')
-            categories = [c for c in guild.categories if c.name == '입퇴장로그']
+            categories = [] if fresh else [c for c in guild.categories if c.name in (LOG_CATEGORY, '입퇴장로그')]
             if len(categories) > 1:
                 raise ValueError('입퇴장로그 카테고리가 여러 개 있습니다. 하나만 남기거나 이름을 구분해 주세요.')
-            category = categories[0] if categories else await guild.create_category('입퇴장로그', reason='입퇴장 로그 자동 설정')
+            old_category = next((c for c in previous_logs if c.type.value == 4), None)
+            perms = {'overwrites': old_category.overwrites} if old_category else {}
+            category = categories[0] if categories else await guild.create_category(LOG_CATEGORY, **perms, reason='입퇴장 로그 자동 설정')
+            if category.name != LOG_CATEGORY:
+                await category.edit(name=LOG_CATEGORY, reason='입퇴장 로그 이름 변경')
             await category.edit(position=0, reason='입퇴장 로그 카테고리 맨 위 배치')
             saved = self.settings(guild.id)
             channels = []
-            for index, name in enumerate(('╭『📥』ㆍ입장로그', '╰『📤』ㆍ퇴장로그')):
+            for index, name in enumerate(LOG_CHANNELS):
                 matches = [c for c in category.text_channels if c.name == name]
                 if len(matches) > 1:
                     raise ValueError(f'{name} 채널이 여러 개 있습니다. 중복 채널 이름을 구분해 주세요.')
                 channel = matches[0] if matches else None
                 previous = guild.get_channel(saved[index]) if saved[index] else None
-                if channel is None and isinstance(previous, discord.TextChannel) and previous.name == name:
+                if not fresh and channel is None and isinstance(previous, discord.TextChannel) and previous.name == name:
                     channel = previous
                     await channel.edit(category=category, reason='입퇴장 로그 카테고리 정리')
                 if channel is None:
-                    channel = await guild.create_text_channel(name, category=category, reason='입퇴장 로그 자동 설정')
+                    old = next((c for c in previous_logs if c.type.value == 0 and c.id == saved[index]), None)
+                    if old is None:
+                        old = next((c for c in previous_logs if c.type.value == 0 and c.name == name), None)
+                    perms = {'overwrites': old.overwrites} if old else {}
+                    channel = await guild.create_text_channel(name, category=category, **perms, reason='입퇴장 로그 자동 설정')
                 permissions = channel.permissions_for(guild.me)
                 if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
                     await channel.set_permissions(guild.me, view_channel=True, send_messages=True, embed_links=True, reason='입퇴장 로그 전송 권한 설정')
@@ -161,6 +190,7 @@ class MemberLogs:
 
 def install(bot, database, panel_feature):
     feature = MemberLogs(bot, database)
+    bot.member_log_service = feature
 
     @bot.tree.command(name='입퇴장로그생성', description='·')
     @app_commands.guild_only()
