@@ -16,6 +16,29 @@ OPTIONS = ('topic','nsfw','slowmode_delay','default_auto_archive_duration',
            'default_thread_slowmode_delay','bitrate','user_limit','rtc_region')
 
 
+async def fetch_channels(guild):
+    """Keep unsupported channels visible to the planner, but never edit them."""
+    try:
+        return await guild.fetch_channels()
+    except discord.InvalidData:
+        from types import SimpleNamespace
+        payload = await guild._state.http.get_all_guild_channels(guild.id)
+        factories = {0: discord.TextChannel, 2: discord.VoiceChannel,
+                     4: discord.CategoryChannel, 13: discord.StageChannel}
+        channels = []
+        for row in payload:
+            kind = int(row['type'])
+            if kind in factories:
+                channel = factories[kind](guild=guild, state=guild._state, data=row)
+            else:
+                parent = row.get('parent_id')
+                channel = SimpleNamespace(id=int(row['id']), name=row.get('name') or str(row['id']),
+                                          type=SimpleNamespace(value=kind),
+                                          category_id=int(parent) if parent else None)
+            channels.append(channel)
+        return channels
+
+
 def index(items, key):
     result = {}
     for item in items:
@@ -245,7 +268,7 @@ class Plan:
             notes.append('패널 연결 또는 역할 반영 미완료로 삭제 보류')
         else:
             latest_roles = {r.id:r for r in await guild.fetch_roles()} if self.delete else {}
-            latest_channels = {c.id:c for c in await guild.fetch_channels()} if self.delete else {}
+            latest_channels = {c.id:c for c in await fetch_channels(guild)} if self.delete else {}
             for obj in self.delete:
                 live = latest_roles.get(obj.id) or latest_channels.get(obj.id)
                 if live is None:
@@ -275,7 +298,7 @@ class Plan:
                 await guild.edit_role_positions(positions=dict(zip(order,positions)), reason='/세팅 역할 순서')
             except discord.HTTPException:
                 notes.append('역할 순서 확인 필요')
-        live = {c.id:c for c in await guild.fetch_channels()}
+        live = {c.id:c for c in await fetch_channels(guild)}
         for row in sorted(self.saved.values(), key=lambda c:(c['type'] != 4,c['position'])):
             c = live.get(self.channels[row['id']].id)
             if c and c.position != row['position']:
@@ -350,9 +373,11 @@ async def plan_for(feature, guild, source, data):
     if not (perms.manage_roles and perms.manage_channels):
         raise ValueError('역할·채널 관리 권한이 필요합니다.')
     roles = await guild.fetch_roles()
-    channels = await guild.fetch_channels()
+    channels = await fetch_channels(guild)
     member_logs.exclude_logs(data)
-    logs = [c for c in channels if c.type.value in (0, 4) and member_logs.is_log_name(c.name)]
+    protected_parents = {c.category_id for c in channels if c.type.value not in (0, 2, 4, 13)}
+    logs = [c for c in channels if c.type.value in (0, 4) and c.id not in protected_parents
+            and member_logs.is_log_name(c.name)]
     ids = {c.id for c in logs}
     plan = Plan(guild, source, data, roles, [c for c in channels if c.id not in ids])
     plan.old_logs = sorted(logs, key=lambda c: (c.type.value, c.id))
