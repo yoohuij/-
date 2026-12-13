@@ -1882,22 +1882,19 @@ async def reset_meeting_reasons(interaction: discord.Interaction) -> None:
 
 
 async def send_meeting_reply(interaction: discord.Interaction, content: str) -> None:
-    # Ending a meeting can replace the channel that owns this interaction.
     quiet = discord.AllowedMentions.none()
     try:
-        await interaction.followup.send(content, ephemeral=True, allowed_mentions=quiet)
+        # The original response is deferred with ephemeral=True.
+        await interaction.edit_original_response(content=content, allowed_mentions=quiet)
         return
-    except (discord.HTTPException, asyncio.TimeoutError) as exc:
-        logging.getLogger(__name__).info(
-            "회의 개인 응답 불가, DM 전환 guild=%s code=%s",
-            interaction.guild.id, getattr(exc, "code", type(exc).__name__),
-        )
+    except (discord.HTTPException, asyncio.TimeoutError):
+        pass
     try:
-        await interaction.user.send(f"[{interaction.guild.name}] {content}", allowed_mentions=quiet)
+        await interaction.followup.send(content, ephemeral=True, allowed_mentions=quiet)
     except (discord.HTTPException, asyncio.TimeoutError) as exc:
         logging.getLogger(__name__).warning(
-            "회의 결과 DM 전송 실패 guild=%s user=%s code=%s",
-            interaction.guild.id, interaction.user.id, getattr(exc, "code", type(exc).__name__),
+            "회의 비공개 응답 실패 guild=%s code=%s",
+            interaction.guild.id, getattr(exc, "code", type(exc).__name__),
         )
 
 
@@ -1940,6 +1937,10 @@ async def process_meeting_state(interaction: discord.Interaction, starting: bool
                 return
         missing_ids = []
         if not starting:
+            chat_id = meeting_chat_feature.channel_id(guild_id)
+            if chat_id and chat_id in (interaction.channel_id, getattr(interaction.channel, "parent_id", None)):
+                await send_meeting_reply(interaction, "이 회의채팅방은 종료 시 교체되어 결과가 사라집니다. 다른 채널에서 /회의 종료를 실행해 주세요. 회의는 아직 진행 중입니다.")
+                return
             meeting_channel = interaction.guild.get_channel(settings.meeting_channel_id)
             if not isinstance(meeting_channel, (discord.VoiceChannel, discord.StageChannel)):
                 await send_meeting_reply(interaction, "회의방을 찾을 수 없습니다. 회의방을 다시 등록한 뒤 종료해 주세요.")
