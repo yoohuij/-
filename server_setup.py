@@ -8,6 +8,7 @@ from contextlib import closing
 import discord
 from discord import app_commands
 import backup_settings
+import member_logs
 
 QUIET = discord.AllowedMentions.none()
 LOG = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ class Plan:
         self.channels = {}
         self.delete = []
         self.removed = 0
+        self.old_logs = None
         self.protected = []
         self.create = []
         self.managed = {}
@@ -235,6 +237,10 @@ class Plan:
                 except discord.HTTPException:
                     notes.append(f'역할 부여 실패 · {uid}')
         # Defer irreversible removal until all replacements and panel bindings exist.
+        if self.old_logs is not None:
+            new_logs = await feature.bot.member_log_service.create_channels(
+                guild, fresh=True, previous_logs=self.old_logs)
+            summary += '\n입퇴장 로그 등록 완료 · ' + ' / '.join(c.mention for c in new_logs)
         if '연결 불가' in summary or not settings or any(n.startswith('역할 부여 실패') for n in notes):
             notes.append('패널 연결 또는 역할 반영 미완료로 삭제 보류')
         else:
@@ -345,7 +351,20 @@ async def plan_for(feature, guild, source, data):
         raise ValueError('역할·채널 관리 권한이 필요합니다.')
     roles = await guild.fetch_roles()
     channels = await guild.fetch_channels()
-    return Plan(guild, source, data, roles, channels)
+    member_logs.exclude_logs(data)
+    logs = [c for c in channels if c.type.value in (0, 4) and member_logs.is_log_name(c.name)]
+    ids = {c.id for c in logs}
+    plan = Plan(guild, source, data, roles, [c for c in channels if c.id not in ids])
+    plan.old_logs = sorted(logs, key=lambda c: (c.type.value, c.id))
+    # A shared category does not make its unrelated children log channels.
+    other = [c for c in plan.delete if getattr(c, 'category_id', None) in ids]
+    plan.protected.extend(other)
+    plan.delete = [c for c in plan.delete if c not in other]
+    plan.delete[:0] = plan.old_logs
+    plan.create.append(('카테고리', member_logs.LOG_CATEGORY))
+    plan.create.extend(('채널', name) for name in member_logs.LOG_CHANNELS)
+    plan.signature += ([(c.id,c.name,c.category_id,c.type.value) for c in plan.old_logs],)
+    return plan
 
 
 def allowed(feature, i):
@@ -423,7 +442,7 @@ def register(feature):
             embed = discord.Embed(title='세팅 전 확인', colour=discord.Colour.orange())
             embed.add_field(name='저장본 → 대상', value=f"{data['name']} ({source}) → {i.guild.name} ({i.guild_id})\n<t:{int(stamp)}:F>", inline=False)
             embed.add_field(name='이름 대조', value=f'재사용 {len(plan.roles)+len(plan.channels)-1}개 · 생성 {len(plan.create)}개 · 삭제 후보 {len(plan.delete)}개', inline=False)
-            embed.description = ('같은 이름은 유지하고 권한·위치·설정 패널 및 멤버 역할을 반영합니다. '
+            embed.description = ('입퇴장 로그는 매번 새로 만들며 기존 로그 기록은 삭제됩니다. 그 외 같은 이름은 유지하고 권한·위치·설정 패널 및 멤버 역할을 반영합니다. '
                                  '첨부된 삭제 후보의 대화·스레드는 복구할 수 없습니다. 미지원 채널은 보존합니다. 120초 안에 확인하세요.')
             if any(x.id == i.channel_id for x in plan.delete):
                 embed.description += '\n명령 채널도 삭제 대상입니다. 결과 수신을 위해 DM을 허용하세요.'
