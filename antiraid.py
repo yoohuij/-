@@ -301,20 +301,7 @@ class AntiRaid:
             await self.report(entry.guild,incident_id,actor,details,result)
 
     async def backup_channels(self, guild):
-        try:
-            return await guild.fetch_channels(), []
-        except discord.InvalidData:
-            payload = await guild._state.http.get_all_guild_channels(guild.id)
-            factories = {0: discord.TextChannel, 2: discord.VoiceChannel,
-                         4: discord.CategoryChannel, 13: discord.StageChannel}
-            channels, unsupported = [], []
-            for item in payload:
-                factory = factories.get(item["type"])
-                if factory is None:
-                    unsupported.append(int(item["id"]))
-                    continue
-                channels.append(factory(guild=guild, state=guild._state, data=item))
-            return channels, unsupported
+        return await server_setup.fetch_channels(guild), []
 
     async def save_backup(self, guild):
         if any(g==guild.id for g,u in self.suspended):
@@ -351,7 +338,7 @@ class AntiRaid:
         data["panel_names"] = server_setup.panel_names(data)
         with closing(self.database()) as db, db:
             db.execute("INSERT OR REPLACE INTO raid_backups VALUES (?,?,?,?)",(guild.id,time.time(),json.dumps(data),json.dumps({"roles":{},"channels":{}})))
-        return f"역할 {len(roles)}개, 채널 {len(data['channels'])}개, 멤버 {len(members)}명, 설정·양식 {len(settings)}종 저장. 자동 역할 {len(automatic)}개는 유저별 역할 기록에서 제외했습니다. 포럼·미디어·공지 채널 등 복구 미지원 {len(data['unsupported'])}개."
+        return f"역할 {len(roles)}개, 채널 {len(data['channels'])}개, 멤버 {len(members)}명, 설정·양식 {len(settings)}종 저장.{f' 자동 역할 제외 {len(automatic)}개.' if automatic else ''} 포럼·미디어·공지 채널 등 복구 미지원 {len(data['unsupported'])}개."
 
     def save_maps(self,guild_id,maps):
         with closing(self.database()) as db, db:
