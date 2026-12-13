@@ -2224,9 +2224,13 @@ async def on_member_join(member: discord.Member):
         async with donation_feature.lock:
             try:
                 await donation_feature.update_rank_roles(member.guild.id)
-            except (ValueError, discord.HTTPException):
+            except (ValueError, discord.HTTPException) as exc:
                 import logging
-                logging.getLogger(__name__).warning('후원 역할 재입장 갱신 실패: %s', member.guild.id)
+                logging.getLogger(__name__).warning(
+                    '후원 역할 재입장 갱신 실패 | 서버명=%r 서버ID=%s 원인=%s: %s',
+                    member.guild.name, member.guild.id,
+                    type(exc).__name__, ' '.join(str(exc).splitlines()),
+                )
 
 
 @bot.event
@@ -2280,8 +2284,12 @@ async def run_startup_updates():
         async with donation_feature.lock:
             try:
                 await donation_feature.update_rank_roles(guild_id)
-            except (ValueError, discord.HTTPException):
-                logging.getLogger(__name__).warning('시작 후원 역할 갱신 실패: %s', guild_id)
+            except (ValueError, discord.HTTPException) as exc:
+                logging.getLogger(__name__).warning(
+                    '시작 후원 역할 갱신 실패 | 서버명=%r 서버ID=%s 원인=%s: %s',
+                    getattr(bot.get_guild(guild_id), 'name', '캐시에 없음'), guild_id,
+                    type(exc).__name__, ' '.join(str(exc).splitlines()),
+                )
         await asyncio.sleep(5)
 
 
