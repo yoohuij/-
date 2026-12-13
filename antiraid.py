@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from contextlib import closing
+import server_setup
 import discord
 from discord import app_commands
 import backup_settings
@@ -52,7 +53,7 @@ class AntiRaid:
         guild_id = interaction.guild.id
         lock = self.lock(guild_id)
         if lock.locked():
-            await interaction.followup.send("저장·복구·서버이전 처리 중입니다.", ephemeral=True)
+            await interaction.followup.send("저장·세팅 처리 중입니다.", ephemeral=True)
             return
         async with lock:
             view = OperationView(self, interaction.user.id, guild_id)
@@ -344,6 +345,8 @@ class AntiRaid:
         for member in members:
             data["member_names"][str(member.id)] = getattr(member, "display_name", str(member.id))
             data["members"][str(member.id)] = [r.id for r in member.roles if not r.is_default() and not r.managed and r.id not in automatic]
+        data["bot_ids"] = [m.id for m in members if m.bot]
+        data["panel_names"] = server_setup.panel_names(data)
         with closing(self.database()) as db, db:
             db.execute("INSERT OR REPLACE INTO raid_backups VALUES (?,?,?,?)",(guild.id,time.time(),json.dumps(data),json.dumps({"roles":{},"channels":{}})))
         return f"역할 {len(roles)}개, 채널 {len(data['channels'])}개, 멤버 {len(members)}명, 설정·양식 {len(settings)}종 저장. 자동 역할 {len(automatic)}개는 유저별 역할 기록에서 제외했습니다. 포럼·미디어·공지 채널 등 복구 미지원 {len(data['unsupported'])}개."
@@ -643,32 +646,6 @@ class OperationView(discord.ui.View):
         self.task.cancel()
         await interaction.followup.send("중단을 요청했습니다. 이미 처리된 변경은 유지됩니다.", ephemeral=True)
 
-class TransferRolesView(discord.ui.View):
-    def __init__(self, feature, user_id, guild_id, snapshot):
-        super().__init__(timeout=120)
-        self.feature, self.user_id, self.guild_id = feature, user_id, guild_id
-        self.snapshot = snapshot
-        self.started = False
-
-    @discord.ui.button(label="역할 이전 시작", style=discord.ButtonStyle.primary)
-    async def confirm(self, interaction, button):
-        await interaction.response.defer(ephemeral=True)
-        if (interaction.guild_id != self.guild_id or interaction.user.id != self.user_id
-                or interaction.user.id != self.feature.bot.application_owner_id
-                or self.feature.blocked(interaction.user.id)):
-            await interaction.followup.send("봇 소유주만 사용할 수 있습니다.", ephemeral=True)
-            return
-        lock = self.feature.lock(self.guild_id)
-        if self.started or lock.locked():
-            await interaction.followup.send("이미 진행했거나 저장·복구 처리 중입니다.", ephemeral=True)
-            return
-        self.started = True
-        button.disabled = True
-        await interaction.edit_original_response(view=self)
-        await self.feature.run_operation(interaction, "서버이전", lambda progress:
-            self.feature.transfer_roles(interaction.guild, self.snapshot[0], self.snapshot[2], progress))
-        self.stop()
-
 class RecoveryView(discord.ui.View):
     def __init__(self,feature,incident_id):
         super().__init__(timeout=None)
@@ -743,34 +720,7 @@ def install(bot,database,owner_check):
             return result+f"\n감지 활성화: 10초 내 삭제 3개 또는 역할 제거 5명. 기록방: {channel.mention}"
         await feature.run_operation(interaction, "저장", work)
 
-    @bot.tree.command(name="서버이전",description="최근 저장본을 확인하고 현재 서버의 같은 이름 역할을 부여합니다.")
-    @app_commands.guild_only()
-    async def transfer(interaction:discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        if interaction.user.id != bot.application_owner_id or feature.blocked(interaction.user.id):
-            await interaction.followup.send("봇 소유주만 사용할 수 있습니다.", ephemeral=True)
-            return
-        snapshot = feature.latest_backup()
-        if snapshot is None:
-            await interaction.followup.send("DB에 저장본이 없습니다. 원본 서버에서 /저장을 먼저 사용해 주세요.", ephemeral=True)
-            return
-        source_id, saved, data = snapshot
-        embed = discord.Embed(title="서버 이전 저장본 확인", colour=discord.Colour.blue())
-        embed.add_field(name="원본 서버", value=data["name"][:1024], inline=False)
-        embed.add_field(name="이전 대상 서버", value=interaction.guild.name, inline=False)
-        embed.add_field(name="저장 시각", value=f"<t:{int(saved)}:F>", inline=False)
-        embed.add_field(name="저장된 역할 / 유저", value=f"{len(data['roles'])}개 / {len(data['members'])}명", inline=False)
-        embed.description = "가장 최근 /저장 기록입니다. 같은 이름의 역할·채널로 기본 설정과 후원 메시지 양식을 연결한 뒤 유저별 일반 역할을 추가합니다. 카테고리·후원 역할·닉네임은 기존 자동 기능으로 갱신합니다. 중복·누락·부여 불가 역할과 의심자는 제외하며 원본 저장본은 유지됩니다."
-        await interaction.followup.send(embed=embed, view=TransferRolesView(feature, interaction.user.id, interaction.guild.id, snapshot),
-                                        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.tree.command(name="복구",description="저장된 채널·역할·멤버 역할 복구")
-    @app_commands.guild_only()
-    async def restore(interaction:discord.Interaction):
-        if not feature.manager(interaction):
-            await interaction.response.send_message("등록 관리자·소유주만 사용할 수 있습니다.",ephemeral=True); return
-        await interaction.response.send_message("마지막 백업의 채널·역할 설정으로 복구합니다. 밴 해제나 의심자 권한 복귀는 하지 않습니다.",
-            view=ConfirmRestore(feature,interaction.user.id),ephemeral=True)
+    server_setup.register(feature)
 
     @bot.tree.command(name="해결",description="소유주 전용 의심자 정지 해제 및 관리 권한 복귀")
     @app_commands.guild_only()
