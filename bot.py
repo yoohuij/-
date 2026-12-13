@@ -1881,11 +1881,31 @@ async def reset_meeting_reasons(interaction: discord.Interaction) -> None:
     )
 
 
+async def send_meeting_reply(interaction: discord.Interaction, content: str) -> None:
+    # Ending a meeting can replace the channel that owns this interaction.
+    quiet = discord.AllowedMentions.none()
+    try:
+        await interaction.followup.send(content, ephemeral=True, allowed_mentions=quiet)
+        return
+    except (discord.HTTPException, asyncio.TimeoutError) as exc:
+        logging.getLogger(__name__).info(
+            "회의 개인 응답 불가, DM 전환 guild=%s code=%s",
+            interaction.guild.id, getattr(exc, "code", type(exc).__name__),
+        )
+    try:
+        await interaction.user.send(f"[{interaction.guild.name}] {content}", allowed_mentions=quiet)
+    except (discord.HTTPException, asyncio.TimeoutError) as exc:
+        logging.getLogger(__name__).warning(
+            "회의 결과 DM 전송 실패 guild=%s user=%s code=%s",
+            interaction.guild.id, interaction.user.id, getattr(exc, "code", type(exc).__name__),
+        )
+
+
 async def change_meeting_state(interaction: discord.Interaction, starting: bool) -> None:
     await interaction.response.defer(ephemeral=True)
     lock = meeting_chat_feature.lock(interaction.guild.id)
     if lock.locked():
-        await interaction.followup.send("회의 처리 중입니다. 잠시 후 다시 시도해 주세요.", ephemeral=True)
+        await send_meeting_reply(interaction, "회의 처리 중입니다. 잠시 후 다시 시도해 주세요.")
         return
     async with lock:
         await process_meeting_state(interaction, starting)
@@ -1893,36 +1913,36 @@ async def change_meeting_state(interaction: discord.Interaction, starting: bool)
 
 async def process_meeting_state(interaction: discord.Interaction, starting: bool) -> None:
     if not can_use_notice_admin(interaction):
-        await interaction.followup.send("소유자 또는 등록된 관리자만 사용할 수 있습니다.", ephemeral=True)
+        await send_meeting_reply(interaction, "소유자 또는 등록된 관리자만 사용할 수 있습니다.")
         return
     guild_id = interaction.guild.id
     phase = meeting_phase(guild_id)
     if (starting and phase == "active") or (not starting and phase != "active"):
-        await interaction.followup.send("이미 회의 중입니다." if starting else "진행 중인 회의가 없습니다.", ephemeral=True)
+        await send_meeting_reply(interaction, "이미 회의 중입니다." if starting else "진행 중인 회의가 없습니다.")
         return
     settings = get_meeting_settings(guild_id)
     if starting and (settings.meeting_channel_id is None or settings.log_channel_id is None):
-        await interaction.followup.send("먼저 회의방과 로그방을 등록해 주세요.", ephemeral=True)
+        await send_meeting_reply(interaction, "먼저 회의방과 로그방을 등록해 주세요.")
         return
     channel = bot.get_channel(settings.notice_channel_id) if settings.notice_channel_id else None
     try:
         if channel is None and settings.notice_channel_id:
             channel = await bot.fetch_channel(settings.notice_channel_id)
         if not isinstance(channel, discord.TextChannel):
-            await interaction.followup.send("공지방을 먼저 등록해 주세요.", ephemeral=True)
+            await send_meeting_reply(interaction, "공지방을 먼저 등록해 주세요.")
             return
         if starting:
             try:
                 await meeting_chat_feature.open(interaction.guild, settings)
             except (ValueError, discord.HTTPException, asyncio.TimeoutError) as exc:
                 logging.getLogger(__name__).exception("회의채팅 잠금 해제 실패")
-                await interaction.followup.send(f"회의채팅방 잠금을 해제하지 못해 시작을 중단했습니다: {exc}", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                await send_meeting_reply(interaction, f"회의채팅방 잠금을 해제하지 못해 시작을 중단했습니다: {exc}")
                 return
         missing_ids = []
         if not starting:
             meeting_channel = interaction.guild.get_channel(settings.meeting_channel_id)
             if not isinstance(meeting_channel, (discord.VoiceChannel, discord.StageChannel)):
-                await interaction.followup.send("회의방을 찾을 수 없습니다. 회의방을 다시 등록한 뒤 종료해 주세요.", ephemeral=True)
+                await send_meeting_reply(interaction, "회의방을 찾을 수 없습니다. 회의방을 다시 등록한 뒤 종료해 주세요.")
                 return
             missing, _ = await get_meeting_non_participants(interaction.guild, settings.meeting_channel_id)
             missing_ids = [member.id for member in missing]
@@ -1932,7 +1952,7 @@ async def process_meeting_state(interaction: discord.Interaction, starting: bool
                 await meeting_chat_feature.close_voice(meeting_channel)
             except (ValueError, discord.HTTPException, asyncio.TimeoutError) as exc:
                 logging.getLogger(__name__).exception("회의 종료 정리 실패")
-                await interaction.followup.send("회의방 퇴장 또는 채팅 청소·잠금을 완료하지 못해 종료를 중단했습니다. 일부 작업은 이미 반영됐을 수 있습니다. 채널 관리·멤버 이동 등 봇 권한을 확인한 뒤 /회의 종료를 다시 실행해 주세요.", ephemeral=True)
+                await send_meeting_reply(interaction, "회의방 퇴장 또는 채팅 청소·잠금을 완료하지 못해 종료를 중단했습니다. 일부 작업은 이미 반영됐을 수 있습니다. 채널 관리·멤버 이동 등 봇 권한을 확인한 뒤 /회의 종료를 다시 실행해 주세요.")
                 return
         
         set_meeting_phase(guild_id, "active" if starting else "ended")
@@ -1944,15 +1964,14 @@ async def process_meeting_state(interaction: discord.Interaction, starting: bool
         )
     except discord.HTTPException:
         set_meeting_phase(guild_id, phase)
-        await interaction.followup.send("안내를 전송하지 못했습니다. 공지방 권한을 확인해 주세요.", ephemeral=True)
+        await send_meeting_reply(interaction, "안내를 전송하지 못했습니다. 공지방 권한을 확인해 주세요.")
         return
     if not starting:
         save_warning_snapshot(guild_id, message.id, missing_ids)
         set_meeting_phase(guild_id, "ended", message.id)
-    await interaction.followup.send(
+    await send_meeting_reply(interaction,
         "회의를 시작했습니다. 입퇴장 로그를 켜고 사유 신청을 마감했습니다." if starting
         else f"회의를 종료하고 입퇴장 로그를 껐습니다. 종료 시점 미참여자 {len(missing_ids)}명을 저장했습니다. 종료 안내에서 경고 부여·사유 초기화를 할 수 있습니다.",
-        ephemeral=True,
     )
 
 
