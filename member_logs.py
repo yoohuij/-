@@ -134,8 +134,11 @@ class MemberLogs:
             return
         inviter = await self.inviter(member.guild) if joined else None
         channel = member.guild.get_channel(channel_id)
+        context = "서버명=%r 서버ID=%s 구분=%s 채널ID=%s"
+        fields = (member.guild.name, member.guild.id, '입장' if joined else '퇴장', channel_id)
         if not isinstance(channel, discord.TextChannel):
-            LOG.warning('입퇴장 로그 채널을 찾을 수 없음: %s', channel_id)
+            reason = '서버 채널 캐시에 없음' if channel is None else f'텍스트 채널 아님 ({type(channel).__name__})'
+            LOG.warning('입퇴장 로그 채널 조회 실패 | ' + context + ' 원인=%s', *fields, reason)
             return
         banner = None
         try:
@@ -143,7 +146,11 @@ class MemberLogs:
             banner = user.banner
         except discord.HTTPException:
             pass
-        await channel.send(embed=make_embed(member, joined, now, inviter, banner, member_count), allowed_mentions=discord.AllowedMentions.none())
+        try:
+            await channel.send(embed=make_embed(member, joined, now, inviter, banner, member_count), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            LOG.warning('입퇴장 로그 전송 실패 | ' + context + ' 원인=%s: %s', *fields,
+                        type(exc).__name__, ' '.join(str(exc).splitlines()))
 
     async def joined(self, member):
         await self.send(member, True)
@@ -168,7 +175,7 @@ def install(bot, database, panel_feature):
             await interaction.followup.send(str(exc), ephemeral=True)
             return
         except discord.HTTPException:
-            LOG.exception('입퇴장 로그 채널 생성 실패')
+            LOG.exception('입퇴장 로그 채널 생성 실패 | 서버명=%r 서버ID=%s', interaction.guild.name, interaction.guild.id)
             await interaction.followup.send('채널 설정을 완료하지 못했습니다. 봇의 채널 관리 권한을 확인하고 다시 실행해 주세요. 이미 생성된 채널은 재사용합니다.', ephemeral=True)
             return
         await interaction.followup.send(f'입퇴장 로그 설정을 완료했습니다.\n입장: {channels[0].mention}\n퇴장: {channels[1].mention}', ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
@@ -180,7 +187,10 @@ def install(bot, database, panel_feature):
                 try:
                     await callback(*args)
                 except Exception:
-                    LOG.exception('입퇴장 로그 처리 실패')
+                    obj = args[0] if args else None
+                    guild = getattr(obj, 'guild', obj)
+                    LOG.exception('입퇴장 로그 처리 실패 | 서버명=%r 서버ID=%s 작업=%s',
+                                  getattr(guild, 'name', '확인 불가'), getattr(guild, 'id', '-'), callback.__name__)
             if previous:
                 await asyncio.gather(previous(*args), log_event())
             else:
