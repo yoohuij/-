@@ -1,5 +1,6 @@
 """Name-based reconciliation shared by the two bots."""
 import asyncio
+from datetime import datetime, timedelta, timezone
 from collections import Counter
 import io
 import json
@@ -474,27 +475,43 @@ class Confirm(discord.ui.View):
             await i.user.send(**kwargs)
 
 
+KST = timezone(timedelta(hours=9))
+
+
+def backup_list(feature):
+    with closing(feature.database()) as db:
+        return db.execute("""
+            SELECT guild_id, saved, json_extract(data, '$.name')
+            FROM raid_backups ORDER BY saved DESC, guild_id DESC
+        """).fetchall()
+
+
 def register(feature):
     @feature.bot.tree.command(name='세팅', description='저장본과 이름을 비교해 복구 또는 서버 이전')
     @app_commands.guild_only()
-    @app_commands.describe(원본서버='저장한 서버 이름 (생략하면 현재 서버 저장본 우선, 없으면 가장 최근 저장본)')
+    @app_commands.describe(원본서버='저장 목록에서 선택 · 서버명/ID 검색 가능 (생략 시 현재 서버 우선, 없으면 최신 저장본)')
     async def setup(i: discord.Interaction, 원본서버: str = None):
         if not allowed(feature,i):
             return await i.response.send_message('봇 소유주 전용입니다.', ephemeral=True)
         await i.response.defer(ephemeral=True)
         try:
-            with closing(feature.database()) as db:
-                rows = db.execute('SELECT guild_id,saved,data FROM raid_backups ORDER BY saved DESC').fetchall()
+            rows = backup_list(feature)
             if 원본서버:
-                rows = [r for r in rows if json.loads(r[2])['name'] == 원본서버]
-                if len(rows)>1:
-                    raise ValueError('같은 이름의 원본 서버가 여러 개입니다. 구분되는 이름으로 다시 저장하세요.')
+                key = 원본서버.strip()
+                rows = [r for r in rows if str(r[0]) == key] or [r for r in rows if r[2] == key]
+                if len(rows) > 1:
+                    raise ValueError('서버 이름이 같습니다. 원본서버 목록에서 ID를 확인하고 선택하세요.')
             else:
                 rows = [r for r in rows if r[0] == i.guild_id] or rows
             if not rows:
-                raise ValueError('원본 서버에서 /저장 후 실행하세요.')
-            source,stamp,raw = rows[0]
-            data = json.loads(raw)
+                raise ValueError('일치하는 저장본이 없습니다. 원본서버 목록을 확인하거나 원본 서버에서 /저장하세요.')
+            source,stamp,_ = rows[0]
+            with closing(feature.database()) as db:
+                record = db.execute('SELECT data FROM raid_backups WHERE guild_id=? AND saved=?',
+                                    (source,stamp)).fetchone()
+            if record is None:
+                raise ValueError('저장본이 변경되었습니다. 다시 선택하세요.')
+            data = json.loads(record[0])
             plan = await plan_for(feature,i.guild,source,data)
             embed = discord.Embed(title='세팅 전 확인', colour=discord.Colour.orange())
             embed.add_field(name='저장본 → 대상', value=f"{data['name']} ({source}) → {i.guild.name} ({i.guild_id})\n<t:{int(stamp)}:F>", inline=False)
@@ -514,3 +531,23 @@ def register(feature):
                                   ephemeral=True,allowed_mentions=QUIET)
         except (ValueError, discord.DiscordException, KeyError) as exc:
             await i.followup.send(f'세팅 준비 중단 · {exc}'[:1900],ephemeral=True,allowed_mentions=QUIET)
+
+    @setup.autocomplete('원본서버')
+    async def sources(i: discord.Interaction, current: str):
+        if not i.guild_id or not allowed(feature, i):
+            return []
+        query = current.strip().casefold()
+        choices = []
+        for number, (gid, stamp, name) in enumerate(backup_list(feature), 1):
+            if query not in name.casefold() and query not in str(gid):
+                continue
+            date = datetime.fromtimestamp(stamp, KST).strftime('%Y-%m-%d %H:%M:%S')
+            prefix, suffix = f'{number}. ', f'({gid}) : {date} KST'
+            room = 100 - len(prefix + suffix)
+            display = ' '.join(name.split())
+            if len(display) > room:
+                display = display[:room-1] + '…'
+            choices.append(app_commands.Choice(name=prefix+display+suffix, value=str(gid)))
+            if len(choices) == 25:
+                break
+        return choices
