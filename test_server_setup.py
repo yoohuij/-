@@ -73,10 +73,38 @@ async def check_setup():
         await p.apply(f)
         assert x.delete.await_count==1 and not y.delete.called and not z.delete.called
         assert plan(roles,[cat,channel(70,'대화',0)]).channels[4].id==70
-        for rs,cs in [(roles+[R(22,'경고',2)],channels),(roles,channels+[channel(80,'대화',0,30)])]:
-            try:plan(rs,cs)
-            except ValueError:pass
-            else:raise AssertionError('duplicate accepted')
+        from copy import deepcopy
+        extra=R(22,'경고',2)
+        twin=channel(80,'대화',0,30)
+        p=plan(roles+[extra],channels+[twin])
+        assert p.duplicates=={'경고'} and p.channel_skips and not p.delete and not p.create
+        assert roles[1] in p.protected and extra in p.protected and twin in p.protected and ch in p.protected
+        count=member.add_roles.await_count
+        assert (await p.apply(f))[2:]==([56],[67])
+        assert member.add_roles.await_count==count and not extra.edit.called and not twin.edit.called
+        p=plan(roles+[extra],channels)
+        assert p.maps()['channels']['4']==40 and '2' not in p.maps()['roles']
+        await p.apply(f)
+        p=plan(roles,channels+[twin])
+        await p.apply(f)
+        assert member.add_roles.await_count==count+1
+        old=deepcopy(data)
+        old['roles'].append(dict(old['roles'][1],id=6))
+        old['channels'].append(dict(old['channels'][1],id=7))
+        p=s.Plan(guild,1,old,roles,channels)
+        assert not p.create and not p.delete and p.skip_ids=={2,6} and {4,7}<=p.held
+        await p.apply(f)
+        p=plan(roles,channels+[channel(88,'회의',4)])
+        assert not p.delete and not p.create and {3,4}<=p.held
+        await p.apply(f)
+        p=plan(roles,channels+[channel(98,'별도',4),channel(99,'대화',0,98)])
+        assert p.channels[4].id==40 and not p.channel_skips
+        restricted=deepcopy(data)
+        restricted['channels'][1]['overwrites']=[[2,True,0,1024]]
+        p=s.Plan(guild,1,restricted,roles+[extra],channels)
+        assert 4 in p.held
+        await p.apply(f)
+        assert not ch.edit.called and not roles[1].delete.called
         assert len(s.report('',[],list(range(41)),[11]))==3
         assert '<@123>' in s.report('',[],[123],[])[0].description
         assert len(s.report('',[],[],[]))==1
