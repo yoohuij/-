@@ -1,5 +1,6 @@
 """Name-based reconciliation shared by the two bots."""
 import asyncio
+from collections import Counter
 import io
 import json
 import logging
@@ -39,16 +40,6 @@ async def fetch_channels(guild):
         return channels
 
 
-def index(items, key):
-    result = {}
-    for item in items:
-        k = key(item)
-        if k in result:
-            raise ValueError(f'중복 이름을 구별할 수 없습니다. {k} · 변경 전 중단')
-        result[k] = item
-    return result
-
-
 def panel_names(data):
     """Keep explicit names for panel fields. Legacy backups have the same names in their inventory."""
     roles = {r['id']: r['name'] for r in data['roles']}
@@ -85,9 +76,13 @@ class Plan:
         self.managed = {}
         if not data.get('members') or not any(r['id'] == source for r in data['roles']):
             raise ValueError('저장본이 불완전합니다.')
-        self.saved_roles = index((r for r in data['roles'] if not r['managed'] and r['id'] != source),
-                                 lambda r: r['name'])
+        saved_roles = [r for r in data['roles'] if not r['managed'] and r['id'] != source]
         live_roles = [r for r in roles if not r.managed and not r.is_default()]
+        counts = Counter(r['name'] for r in saved_roles) | Counter(r.name for r in live_roles)
+        self.duplicates = {name for name, count in counts.items() if count > 1}
+        self.skip_ids = {r['id'] for r in saved_roles if r['name'] in self.duplicates}
+        self.saved_roles = {r['name']: r for r in saved_roles if r['id'] not in self.skip_ids}
+        self.skipped = ['중복 역할 · '+name for name in sorted(self.duplicates)]
         for r in roles:
             if r.is_default():
                 self.roles[source] = r
@@ -98,53 +93,71 @@ class Plan:
                         self.managed[old['id']] = r
         for name, row in self.saved_roles.items():
             matches = [r for r in live_roles if r.name == name]
-            if len(matches) > 1:
-                raise ValueError(f'역할 이름 중복 · {name}')
             if matches:
                 self.roles[row['id']] = matches[0]
             else:
                 self.create.append(('역할', name))
         for r in live_roles:
-            if r.name not in self.saved_roles:
+            if r.name in self.duplicates:
+                self.protected.append(r)
+            elif r.name not in self.saved_roles:
                 (self.delete if r < guild.me.top_role else self.protected).append(r)
 
         parents = {c['id']: c['name'] for c in data['channels'] if c['type'] == 4}
         current = {c.id: c.name for c in channels if c.type.value == 4}
         def key(c):
             return c['type'], c['name'], parents[c['category']] if c['category'] else None
-        self.saved = index(data['channels'], key)
+        # Never drop a deny rule when its role cannot be matched.
+        self.held = {c['id'] for c in data['channels'] if any(
+            is_role and uid in self.skip_ids and deny for uid,is_role,allow,deny in c['overwrites'])}
+        self.held.update(c['id'] for c in data['channels'] if c['category'] in self.held)
+        self.skipped.extend('중복 역할 접근 제한으로 유지 · '+c['name']
+                            for c in data['channels'] if c['id'] in self.held)
         supported = [c for c in channels if c.type.value in (0, 2, 4, 13)]
         excluded = [c for c in channels if c.type.value not in (0, 2, 4, 13)]
         self.protected.extend(excluded)
-        candidates = {}
+        saved, live = {}, {}
+        for row in data['channels']:
+            saved.setdefault(key(row), []).append(row)
         for c in supported:
-            candidates.setdefault((c.type.value, c.name, current.get(c.category_id)), []).append(c)
-        # Exact category matches take precedence over a unique moved channel.
-        for k, row in self.saved.items():
-            if k[0] not in (0, 2, 4, 13):
-                raise ValueError('지원하지 않는 저장 채널 종류')
-            matches = candidates.get(k, [])
-            if len(matches) > 1:
-                raise ValueError(f'같은 위치에 채널 이름 중복 · {k}')
-            if matches:
-                self.channels[row['id']] = matches.pop()
-        for k, row in self.saved.items():
-            if row['id'] in self.channels:
-                continue
-            matches = [c for ck, group in candidates.items() if ck[:2] == k[:2] for c in group]
-            if matches:
-                pending = sum(ck[:2] == k[:2] and item['id'] not in self.channels for ck,item in self.saved.items())
-                if len(matches) > 1 or pending > 1:
-                    raise ValueError(f'상위 카테고리 확인 필요 · {k[1]}')
-                c = matches[0]
-                self.channels[row['id']] = c
-                candidates[(k[0], k[1], current.get(c.category_id))].remove(c)
-            else:
+            live.setdefault((c.type.value, c.name, current.get(c.category_id)), []).append(c)
+        keys = set(saved) | set(live)
+        ambiguous = {k for k in keys if len(saved.get(k, [])) > 1 or len(live.get(k, [])) > 1}
+        parents_ambiguous = {k[1] for k in ambiguous if k[0] == 4}
+        ambiguous.update(k for k in keys if k[2] in parents_ambiguous)
+        # Match exact paths first. Move a channel only if the remaining pair is unique.
+        for k in keys - ambiguous:
+            if k in saved and k in live:
+                self.channels[saved[k][0]['id']] = live[k][0]
+        for pair in {k[:2] for k in keys}:
+            paths = {k for k in keys if k[:2] == pair}
+            pending = [k for k in paths if k in saved and k not in live]
+            extra = [k for k in paths if k in live and k not in saved]
+            if paths & ambiguous:
+                ambiguous.update(pending + extra)
+            elif pending and extra:
+                if len(pending) == len(extra) == 1:
+                    self.channels[saved[pending[0]][0]['id']] = live[extra[0]][0]
+                else:
+                    ambiguous.update(pending + extra)
+        self.saved = {k:group[0] for k,group in saved.items() if k not in ambiguous}
+        self.channel_skips = []
+        for k in sorted(ambiguous, key=str):
+            self.held.update(c['id'] for c in saved.get(k, []))
+            label = '카테고리' if k[0] == 4 else '채널'
+            self.channel_skips.append(f'{label} · {k[2] or "최상위"} / {k[1]}')
+        self.skipped.extend('중복 경로 · '+name for name in self.channel_skips)
+        for k,row in self.saved.items():
+            if row['id'] not in self.channels and row['id'] not in self.held:
                 self.create.append(('카테고리' if k[0] == 4 else '채널', k[1]))
+        used = {c.id for c in self.channels.values()}
         protected_parents = {c.category_id for c in excluded}
-        for group in candidates.values():
+        protected_parents.update(c.category_id for uid,c in self.channels.items() if uid in self.held)
+        protected_parents.update(c.category_id for k in ambiguous for c in live.get(k, []))
+        for k,group in live.items():
             for c in group:
-                (self.protected if c.id in protected_parents else self.delete).append(c)
+                if c.id not in used:
+                    (self.protected if k in ambiguous or c.id in protected_parents else self.delete).append(c)
         self.delete.sort(key=lambda obj: 2 if isinstance(obj, discord.Role) else int(obj.type.value == 4))
         self.signature = (sorted((r.id,r.name,r.position,r.permissions.value,r.managed) for r in roles),
                           sorted((c.id,c.name,c.category_id,c.type.value) for c in channels),
@@ -158,7 +171,7 @@ class Plan:
             if name in self.saved_roles:
                 maps['roles'][old] = self.roles[self.saved_roles[name]['id']].id
         for old, key in refs.get('channels', {}).items():
-            if tuple(key) in self.saved:
+            if tuple(key) in self.saved and self.saved[tuple(key)]['id'] in self.channels:
                 maps['channels'][old] = self.channels[self.saved[tuple(key)]['id']].id
         return maps
 
@@ -166,12 +179,13 @@ class Plan:
         rows = [f'삭제 · {getattr(x, "type", "역할")} · {x.name} ({x.id})' for x in self.delete]
         rows += [f'생성 · {kind} · {name}' for kind,name in self.create]
         rows += [f'보호 · {x.name}' for x in self.protected]
+        rows.extend('건너뜀 · '+note for note in self.skipped)
         return '\n'.join(rows) or '생성·삭제 없음'
 
     async def apply(self, feature):
         guild, data = self.guild, self.data
         reason = '소유주 확인 · /세팅'
-        notes = []
+        notes = self.skipped.copy()
         settings = data.get('settings', {})
         automatic = set(data.get('automatic_roles', []))
         if not hasattr(feature, 'refresh_settings'):
@@ -188,7 +202,7 @@ class Plan:
                     for m in members.values()):
                     raise ValueError(f"권한이 늘어나는 역할에 저장본 외 보유자가 있습니다 · {r['name']}")
         for r in sorted(data['roles'], key=lambda x:x['position']):
-            if r['managed']:
+            if r['managed'] or r['id'] in self.skip_ids:
                 continue
             role = self.roles.get(r['id'])
             if role and not role.is_default() and role >= guild.me.top_role:
@@ -210,10 +224,15 @@ class Plan:
                     4:guild.create_category, 13:guild.create_stage_channel}
         ordered = sorted(data['channels'], key=lambda c:(c['type'] != 4, c['position']))
         for row in ordered:
+            if row["id"] in self.held:
+                continue
             channel = self.channels.get(row['id'])
-            ow = {}
+            ow = {role: rule for role, rule in (channel.overwrites.items() if channel else ())
+                  if isinstance(role, discord.Role) and role.name in self.duplicates}
             for uid, isrole, allow, deny in row['overwrites']:
                 if isrole:
+                    if uid in self.skip_ids:
+                        continue
                     target = self.roles.get(uid) or self.managed.get(uid)
                     if target is None:
                         if deny:
@@ -243,7 +262,18 @@ class Plan:
 
         maps = self.maps()
         if settings:
-            summary = backup_settings.apply(feature.database, guild.id, settings, maps, moving=self.source != guild.id)
+            applicable = dict(settings)
+            for table, fields in backup_settings.CONFIG.items():
+                for record in settings.get(table, []):
+                    refs = dict(fields)
+                    if table == 'meeting_deputies' and record.get('kind') == 'role':
+                        refs['target_id'] = 'roles'
+                    if any(record.get(col) in (self.skip_ids if kind == 'roles' else self.held)
+                           for col,kind in refs.items()):
+                        applicable.pop(table, None)
+                        notes.append('중복 역할 관련 설정 유지 · '+table)
+                        break
+            summary = backup_settings.apply(feature.database, guild.id, applicable, maps, moving=self.source != guild.id)
         else:
             summary = '구버전 저장본에 설정 패널 정보 없음 · 원본에서 /저장 필요'
         if self.source == guild.id:
@@ -300,6 +330,8 @@ class Plan:
                 notes.append('역할 순서 확인 필요')
         live = {c.id:c for c in await fetch_channels(guild)}
         for row in sorted(self.saved.values(), key=lambda c:(c['type'] != 4,c['position'])):
+            if row['id'] in self.held:
+                continue
             c = live.get(self.channels[row['id']].id)
             if c and c.position != row['position']:
                 try:
@@ -469,6 +501,10 @@ def register(feature):
             embed.add_field(name='이름 대조', value=f'재사용 {len(plan.roles)+len(plan.channels)-1}개 · 생성 {len(plan.create)}개 · 삭제 후보 {len(plan.delete)}개', inline=False)
             embed.description = ('입퇴장 로그는 매번 새로 만들며 기존 로그 기록은 삭제됩니다. 그 외 같은 이름은 유지하고 권한·위치·설정 패널 및 멤버 역할을 반영합니다. '
                                  '첨부된 삭제 후보의 대화·스레드는 복구할 수 없습니다. 미지원 채널은 보존합니다. 120초 안에 확인하세요.')
+            if plan.channel_skips:
+                embed.add_field(name='중복 채널·카테고리 건너뜀', value='\n'.join(plan.channel_skips)[:1000], inline=False)
+            if plan.duplicates:
+                embed.add_field(name='중복 역할 건너뜀', value=', '.join(sorted(plan.duplicates))[:1000], inline=False)
             if any(x.id == i.channel_id for x in plan.delete):
                 embed.description += '\n명령 채널도 삭제 대상입니다. 결과 수신을 위해 DM을 허용하세요.'
             if not data.get('settings'):
