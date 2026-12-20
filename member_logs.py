@@ -92,6 +92,25 @@ async def lock_log(guild, channel):
         await channel.edit(overwrites=desired, reason='입퇴장 로그 읽기 전용 설정')
 
 
+async def disable_system_notices(guild):
+    """Keep unrelated system channel preferences and the channel itself intact."""
+    flags = getattr(guild, 'system_channel_flags', None)
+    if flags is None:
+        return
+    before = flags.value
+    flags.join_notifications = False
+    flags.join_notification_replies = False
+    flags.premium_subscriptions = False
+    flags.guild_reminder_notifications = False
+    if flags.value == before:
+        return
+    try:
+        await guild.edit(system_channel_flags=flags, reason='입퇴장 로그 사용 · 참가 알림 4종 끄기')
+    except (discord.DiscordException, asyncio.TimeoutError) as exc:
+        LOG.warning('참가 알림 설정 실패 | 서버명=%r 서버ID=%s 서버 관리 권한 확인 | %s',
+                    guild.name, guild.id, exc)
+
+
 class MemberLogs:
     def __init__(self, bot, database):
         self.bot, self.database = bot, database
@@ -144,6 +163,7 @@ class MemberLogs:
             await channels[1].edit(position=1, reason='퇴장 로그 아래쪽 배치')
             with closing(self.database()) as db, db:
                 db.execute('INSERT INTO member_log_settings VALUES (?,?,?) ON CONFLICT(guild_id) DO UPDATE SET join_channel=excluded.join_channel,leave_channel=excluded.leave_channel', (guild.id, channels[0].id, channels[1].id))
+            await disable_system_notices(guild)
             await self.seed(guild)
             return channels
 
@@ -163,7 +183,10 @@ class MemberLogs:
     async def ready(self):
         for guild in self.bot.guilds:
             async with self.setup_locks.setdefault(guild.id, asyncio.Lock()):
-                for cid in dict.fromkeys(self.settings(guild.id)):
+                registered = self.settings(guild.id)
+                if any(registered):
+                    await disable_system_notices(guild)
+                for cid in dict.fromkeys(registered):
                     if not cid:
                         continue
                     try:
