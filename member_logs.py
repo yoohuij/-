@@ -52,6 +52,46 @@ def make_embed(member, joined, now, inviter=None, banner=None, member_count=None
     return embed
 
 
+WRITE_FLAGS = ('send_messages', 'send_messages_in_threads',
+               'create_public_threads', 'create_private_threads')
+
+
+def log_overwrites(guild, existing):
+    # Work on copies so the caller can compare against the original permissions.
+    result = {}
+    for target, current in existing.items():
+        rule = discord.PermissionOverwrite.from_pair(*current.pair())
+        if target.id == guild.me.id:
+            target = guild.me
+        elif target.id == guild.id:
+            target = guild.default_role
+        elif not getattr(target, 'bot', False):
+            # An explicit allow on a role or user overrides the @everyone deny.
+            for flag in WRITE_FLAGS:
+                if getattr(rule, flag) is True:
+                    setattr(rule, flag, None)
+        if not rule.is_empty():
+            result[target] = rule
+    base = result.setdefault(guild.default_role, discord.PermissionOverwrite())
+    for flag in WRITE_FLAGS:
+        setattr(base, flag, False)
+    # Preserve deliberate privacy restrictions.
+    if base.view_channel is not False:
+        base.view_channel = True
+    if base.read_message_history is not False:
+        base.read_message_history = True
+    writer = result.setdefault(guild.me, discord.PermissionOverwrite())
+    writer.update(view_channel=True, read_message_history=True, send_messages=True, embed_links=True)
+    return result
+
+
+async def lock_log(guild, channel):
+    current = channel.overwrites
+    desired = log_overwrites(guild, current)
+    if current != desired:
+        await channel.edit(overwrites=desired, reason='입퇴장 로그 읽기 전용 설정')
+
+
 class MemberLogs:
     def __init__(self, bot, database):
         self.bot, self.database = bot, database
@@ -93,11 +133,12 @@ class MemberLogs:
                     old = next((c for c in previous_logs if c.type.value == 0 and c.id == saved[index]), None)
                     if old is None:
                         old = next((c for c in previous_logs if c.type.value == 0 and c.name == name), None)
-                    perms = {'overwrites': old.overwrites} if old else {}
-                    channel = await guild.create_text_channel(name, category=category, **perms, reason='입퇴장 로그 자동 설정')
-                permissions = channel.permissions_for(guild.me)
-                if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
-                    await channel.set_permissions(guild.me, view_channel=True, send_messages=True, embed_links=True, reason='입퇴장 로그 전송 권한 설정')
+                    base = old.overwrites if old else category.overwrites
+                    channel = await guild.create_text_channel(
+                        name, category=category, overwrites=log_overwrites(guild, base),
+                        reason='입퇴장 로그 자동 설정')
+                else:
+                    await lock_log(guild, channel)
                 channels.append(channel)
             await channels[0].edit(position=0, reason='입장 로그 위쪽 배치')
             await channels[1].edit(position=1, reason='퇴장 로그 아래쪽 배치')
@@ -121,6 +162,17 @@ class MemberLogs:
 
     async def ready(self):
         for guild in self.bot.guilds:
+            async with self.setup_locks.setdefault(guild.id, asyncio.Lock()):
+                for cid in dict.fromkeys(self.settings(guild.id)):
+                    if not cid:
+                        continue
+                    try:
+                        channel = guild.get_channel(cid) or await guild.fetch_channel(cid)
+                        if isinstance(channel, discord.TextChannel):
+                            await lock_log(guild, channel)
+                    except (discord.DiscordException, asyncio.TimeoutError) as exc:
+                        LOG.warning('입퇴장 로그 권한 적용 실패 | 서버명=%r 서버ID=%s 채널ID=%s 원인=%s',
+                                    guild.name, guild.id, cid, exc)
             await self.seed(guild)
 
     async def invite_created(self, invite):
