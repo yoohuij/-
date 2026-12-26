@@ -50,6 +50,32 @@ async def check():
             with closing(database()) as db:
                 assert db.execute('SELECT * FROM meeting_settings').fetchone()==(2,111,222)
                 assert db.execute('SELECT * FROM meeting_chat').fetchone()==(2,live[2].id)
+        roles = []
+        async def create_role(**opts):
+            role = Mock()
+            role.name = opts['name']
+            role.id = 88
+            role.is_default.return_value = False
+            roles.append(role)
+            return role
+        guild.create_role = AsyncMock(side_effect=create_role)
+        guild.fetch_roles.return_value = roles
+        template = dict(id=30,name='회의팀',managed=False,permissions=1024,colour=123,hoist=True,mentionable=False)
+        data['roles'] = [template, dict(template,id=31,name='기타')]
+        for index in (0,2):
+            data['channels'][index]['overwrites'] = [[30,True,1024,0]]
+        for c in live[1:]:
+            c.edit.return_value = c
+        for _ in range(2):
+            await s.restore_meeting(feature,guild,1,data)
+        guild.create_role.assert_awaited_once()
+        assert guild.create_role.call_args.kwargs['permissions'].value == 1024
+        assert roles[0] in live[2].edit.call_args.kwargs['overwrites']
+        roles[0].edit.assert_not_called()
+        roles.append(roles[0])
+        result = await s.restore_meeting(feature,guild,1,data)
+        assert '권한 대상 연결 불가' in result
+        guild.create_role.assert_awaited_once()
         data['channels'].append(row(8,'회의2',4,None))
         try:
             await s.restore_meeting(feature,guild,1,data)
