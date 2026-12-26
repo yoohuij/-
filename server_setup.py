@@ -551,3 +551,159 @@ def register(feature):
             if len(choices) == 25:
                 break
         return choices
+
+    @feature.bot.tree.command(name='회의세팅', description='저장본의 회의 카테고리와 하위 채널만 복구합니다')
+    @app_commands.guild_only()
+    @app_commands.describe(원본서버='생략하면 현재 서버 저장본 사용', 카테고리='저장된 회의 카테고리 이름 (여러 개일 때 지정)')
+    async def meeting_setup(i: discord.Interaction, 원본서버: str = None, 카테고리: str = None):
+        if not allowed(feature, i):
+            return await i.response.send_message('봇 소유주 전용입니다.', ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        try:
+            key = 원본서버.strip() if 원본서버 else str(i.guild_id)
+            rows = backup_list(feature)
+            matches = [r for r in rows if str(r[0]) == key] or [r for r in rows if 원본서버 and r[2] == key]
+            if len(matches) != 1:
+                raise ValueError('원본서버 목록에서 저장본을 선택해 주세요.')
+            source = matches[0][0]
+            lock = feature.lock(i.guild_id)
+            panel = getattr(feature.bot, 'setup_panel', None)
+            chat = getattr(panel, 'ns', {}).get('meeting_chat_feature')
+            chat_lock = chat.lock(i.guild_id) if chat else asyncio.Lock()
+            if lock.locked() or chat_lock.locked():
+                raise ValueError('다른 세팅 또는 회의 작업이 진행 중입니다.')
+            async with lock, chat_lock:
+                if chat:
+                    state = chat.rotation(i.guild_id)
+                    if state and state['phase'] != 'done':
+                        raise ValueError('회의 채팅방 교체가 끝난 뒤 다시 실행해 주세요.')
+                backup = feature.backup(source)
+                if not backup:
+                    raise ValueError('저장본을 찾을 수 없습니다.')
+                result = await restore_meeting(feature, i.guild, source, backup[1], 카테고리)
+        except ValueError as exc:
+            result = str(exc)
+        except Exception:
+            LOG.exception('회의세팅 실패')
+            result = '회의세팅 중단 · 이미 적용된 항목은 유지됩니다. 호스팅 로그를 확인해 주세요.'
+        await i.followup.send(result[:1950], ephemeral=True, allowed_mentions=QUIET)
+
+    meeting_setup.autocomplete('원본서버')(sources)
+
+
+def bind_meeting(database, guild_id, data, restored):
+    count = 0
+    with closing(database()) as db, db:
+        for table in ('meeting_settings', 'meeting_chat'):
+            for row in data.get('settings', {}).get(table, []):
+                for col in backup_settings.CONFIG[table]:
+                    target = restored.get(row.get(col))
+                    if target is None:
+                        continue
+                    db.execute(f'INSERT INTO {table}(guild_id,{col}) VALUES (?,?) '
+                               f'ON CONFLICT(guild_id) DO UPDATE SET {col}=excluded.{col}',
+                               (guild_id, target.id))
+                    if table == 'meeting_chat':
+                        db.execute("DELETE FROM meeting_chat_rotation WHERE guild_id=? AND phase='done'", (guild_id,))
+                    count += 1
+    return count
+
+
+async def restore_meeting(feature, guild, source, data, name=None):
+    cats = [r for r in data['channels'] if r['type'] == 4 and '회의' in r['name']]
+    if name:
+        cats = [r for r in cats if r['name'] == name.strip()]
+    if len(cats) != 1:
+        raise ValueError('저장본에서 회의 카테고리를 하나만 지정해 주세요. 후보 · ' +
+                         (', '.join(r['name'] for r in cats) or '없음'))
+    cat = cats[0]
+    children = sorted((r for r in data['channels'] if r['category'] == cat['id']),
+                      key=lambda r: r['position'])
+    live = await fetch_channels(guild)
+    parents = [c for c in live if c.type.value == 4 and c.name == cat['name']]
+    if len(parents) > 1:
+        raise ValueError('대상 서버에 같은 이름의 회의 카테고리가 여러 개 있어 변경하지 않았습니다.')
+    roles = await guild.fetch_roles()
+    saved = {r['id']:r['name'] for r in data['roles']}
+    names = Counter(saved.values())
+    role_map = {source:guild.default_role}
+    for role in roles:
+        if not role.is_default() and names[role.name] == 1 and sum(x.name == role.name for x in roles) == 1:
+            old = next(k for k,v in saved.items() if v == role.name)
+            if old != source:
+                role_map[old] = role
+    creators = {0:guild.create_text_channel, 2:guild.create_voice_channel,
+                4:guild.create_category, 13:guild.create_stage_channel}
+    restored, notes = {}, []
+    created = 0
+    counts = Counter((r['type'],r['name']) for r in children)
+    parent = parents[0] if parents else None
+    existing = [c for c in live if parent and c.category_id == parent.id]
+    reason = '/회의세팅'
+    for row in [cat, *children]:
+        kind, label = row['type'], row['name']
+        if kind != 4 and parent is None:
+            break
+        matches = parents if kind == 4 else [c for c in existing if c.type.value == kind and c.name == label]
+        if kind not in creators or len(matches) > 1 or counts[kind,label] > 1:
+            notes.append('중복 또는 미지원 · '+label)
+            continue
+        obj = matches[0] if matches else None
+        try:
+            ow = {}
+            for uid, is_role, allow, deny in row['overwrites']:
+                target = role_map.get(uid) if is_role else guild.get_member(uid)
+                if not is_role and target is None:
+                    try:
+                        target = await guild.fetch_member(uid)
+                    except discord.NotFound:
+                        target = None
+                if target is None:
+                    notes.append(f'권한 대상 연결 불가 · {label} / {saved.get(uid, uid)}')
+                    break
+                ow[target] = discord.PermissionOverwrite.from_pair(discord.Permissions(allow), discord.Permissions(deny))
+            else:
+                opts = {k:row[k] for k in OPTIONS if k in row}
+                if 'bitrate' in opts:
+                    opts['bitrate'] = min(opts['bitrate'], guild.bitrate_limit)
+                opts['overwrites'] = ow
+                if obj is None:
+                    if kind != 4:
+                        opts['category'] = parent
+                    obj = await creators[kind](label, **opts, reason=reason)
+                    created += 1
+                else:
+                    changes = {k:v for k,v in opts.items() if getattr(obj,k,None) != v}
+                    if kind == 4 and changes and any(counts[c.type.value,c.name] != 1 or sum(x.name == c.name and x.type == c.type for x in existing) > 1 for c in existing):
+                        notes.append('추가 채널 보호를 위해 카테고리 권한 유지')
+                        changes = {}
+                    if changes:
+                        obj = await obj.edit(**changes, reason=reason) or obj
+                if kind == 4:
+                    parent = obj
+                else:
+                    restored[row['id']] = obj
+                continue
+        except discord.HTTPException as exc:
+            LOG.warning('회의세팅 서버=%s 채널=%s 종류=%s 오류=%s', guild.id,label,kind,exc.code)
+            notes.append(f'{"스테이지" if kind == 13 else "채널"} 건너뜀 · {label} ({exc.code})')
+        if kind == 4:
+            parent = None
+    linked = bind_meeting(feature.database, guild.id, data, restored)
+    # Use only positions already occupied by restored siblings.
+    for bucket in ((0,), (2,13)):
+        group = [restored[r['id']] for r in children if r['type'] in bucket and r['id'] in restored]
+        if len(group) < 2:
+            continue
+        positions = sorted(c.position for c in group)
+        if len(set(positions)) != len(group):
+            notes.append('채널 순서 확인 필요')
+            continue
+        moves = [dict(id=c.id, position=p) for c,p in zip(group,positions) if c.position != p]
+        if moves:
+            try:
+                await guild._state.http.bulk_channel_update(guild.id, moves, reason=reason)
+            except discord.HTTPException:
+                notes.append('채널 순서 확인 필요')
+    return (f"**회의세팅 결과 · {cat['name']}**\n하위 채널 {len(restored)}/{len(children)}개 · "
+            f"신규 생성 {created}개(카테고리 포함) · 패널 연결 {linked}개\n" + '\n'.join(notes))
