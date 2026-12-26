@@ -1,3 +1,5 @@
+import uuid
+import zlib
 from contextlib import closing
 import re
 import json
@@ -53,19 +55,68 @@ def snapshot(database, guild_id):
             cursor = db.execute(f'SELECT * FROM {table} WHERE guild_id=?', (guild_id,))
             columns = [c[0] for c in cursor.description]
             result[table] = [dict(zip(columns, row)) for row in cursor]
-        records = {}
-        for table in sorted(tables):
-            if table.startswith('sqlite_') or table in {'raid_backups', 'server_transfer_archives'}:
-                continue
-            quoted = '"' + table.replace('"', '""') + '"'
-            columns = [r[1] for r in db.execute(f'PRAGMA table_info({quoted})')]
-            scoped = 'guild_id' in columns and table not in SHARED
-            cursor = db.execute(f'SELECT * FROM {quoted}' + (' WHERE guild_id=?' if scoped else ''),
-                                (guild_id,) if scoped else ())
-            records[table] = {'columns': columns, 'rows': [[archived_value(v) for v in row] for row in cursor],
-                              'scope': 'server' if scoped else 'shared'}
-        result['__database__'] = {'source_guild_id': guild_id, 'tables': records}
     return result
+
+
+def save_archive(db, source):
+    # Keep the bulk records out of the JSON loaded for previews and restores.
+    db.execute("""CREATE TABLE IF NOT EXISTS raid_archive_chunks(
+        source INTEGER, target INTEGER, seq INTEGER, token TEXT, payload BLOB,
+        PRIMARY KEY(source,target,seq)) WITHOUT ROWID""")
+    db.execute("DELETE FROM raid_archive_chunks WHERE source=? AND target=0", (source,))
+    token = uuid.uuid4().hex
+    records = {}
+    buffer = bytearray()
+    seq = 0
+
+    def flush():
+        nonlocal seq
+        db.execute("INSERT INTO raid_archive_chunks VALUES (?,0,?,?,?)",
+                   (source, seq, token, zlib.compress(buffer, 1)))
+        buffer.clear()
+        seq += 1
+
+    tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+    for table in sorted(tables):
+        if table.startswith('sqlite_') or table in {
+            'raid_backups', 'server_transfer_archives', 'raid_archive_chunks', 'member_log_settings'
+        }:
+            continue
+        quoted = '"' + table.replace('"', '""') + '"'
+        columns = [r[1] for r in db.execute(f'PRAGMA table_info({quoted})')]
+        scoped = 'guild_id' in columns and table not in SHARED
+        cursor = db.execute(f'SELECT * FROM {quoted}' + (' WHERE guild_id=?' if scoped else ''),
+                            (source,) if scoped else ())
+        records[table] = {'columns': columns, 'scope': 'server' if scoped else 'shared'}
+        for row in cursor:
+            line = json.dumps([table, [archived_value(v) for v in row]], ensure_ascii=False)
+            buffer.extend(line.encode('utf-8'))
+            buffer.append(10)
+            if len(buffer) >= 65536:
+                flush()
+    if buffer or not seq:
+        flush()
+    return dict(source_guild_id=source, tables=records, format='zlib-jsonl-v1', token=token, chunks=seq)
+
+
+def copy_archive(db, archive, target):
+    source = archive['source_guild_id']
+    if not target:
+        raise ValueError('대상 서버 ID 오류')
+    db.execute("DELETE FROM raid_archive_chunks WHERE source=? AND target=?", (source, target))
+    if archive.get('format') != 'zlib-jsonl-v1':
+        return
+    cursor = db.execute("SELECT seq,payload FROM raid_archive_chunks WHERE source=? AND target=0 AND token=? ORDER BY seq",
+                        (source, archive['token']))
+    count = 0
+    for seq, payload in cursor:
+        if seq != count:
+            break
+        db.execute("INSERT INTO raid_archive_chunks VALUES (?,?,?,?,?)",
+                   (source, target, seq, archive['token'], payload))
+        count += 1
+    if count != archive['chunks']:
+        raise ValueError('백업이 변경되었거나 일부가 없습니다. 저장본을 다시 확인하세요.')
 
 
 def automatic_roles(settings):
@@ -110,6 +161,10 @@ def apply(database, guild_id, settings, maps, *, moving=False):
     with closing(database()) as db, db:
         archive = settings.get('__database__')
         if archive:
+            if archive.get('format') == 'zlib-jsonl-v1' or db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raid_archive_chunks'"
+            ).fetchone():
+                copy_archive(db, archive, guild_id)
             db.execute('CREATE TABLE IF NOT EXISTS server_transfer_archives (guild_id INTEGER NOT NULL, source_guild_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(guild_id,source_guild_id))')
             db.execute('INSERT OR REPLACE INTO server_transfer_archives VALUES (?,?,?)',
                        (guild_id, archive['source_guild_id'], json.dumps(archive, ensure_ascii=False)))
