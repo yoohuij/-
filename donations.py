@@ -167,7 +167,9 @@ class DonationFeature:
             try:
                 await updater(guild_id)
             except (ValueError, discord.HTTPException) as error:
-                errors.append(type(error).__name__)
+                label = {'_update_rank_roles': '순위', 'update_tier_roles': '금액별',
+                         'update_supporter_role': '기본 후원자'}[updater.__name__]
+                errors.append(f'{label} · {error}')
         if errors:
             raise ValueError('후원 역할 갱신 실패: ' + ', '.join(errors))
 
@@ -176,6 +178,7 @@ class DonationFeature:
         with self.store.connection() as db:
             tiers = db.execute('SELECT 1,role_id FROM donation_supporter_role WHERE guild_id=?' if common else 'SELECT amount,role_id FROM donation_tiers WHERE guild_id=? ORDER BY amount', (guild_id,)).fetchall()
             tracked = set(db.execute(f'SELECT user_id,role_id FROM {assignment_table} WHERE guild_id=?', (guild_id,)))
+        tiers = [(amount, rid) for amount, rid in tiers if rid is not None]
         if not tiers and not tracked:
             return
         guild = self.bot.get_guild(guild_id)
@@ -224,16 +227,23 @@ class DonationFeature:
         with self.store.connection() as db:
             config = db.execute('SELECT first_role,second_role,third_role FROM donation_rank_roles WHERE guild_id=?', (guild_id,)).fetchone()
             tracked = set(db.execute('SELECT user_id,role_id FROM donation_role_assignments WHERE guild_id=?', (guild_id,)))
-        if not config:
+        if not config or (not any(config) and not tracked):
             return
         guild = self.bot.get_guild(guild_id)
         if guild is None or guild.me is None or not guild.me.guild_permissions.manage_roles:
             raise ValueError('봇 역할 관리 권한을 확인해 주세요.')
-        roles = [guild.get_role(rid) for rid in config]
-        if any(r is None or r.is_default() or r.managed or r >= guild.me.top_role for r in roles):
-            raise ValueError('랭킹 역할이 없거나 봇보다 높습니다.')
-        
-        desired = {uid: config[index] for index, (uid, _) in enumerate(self.store.totals()[:3])}
+        for rank, rid in enumerate(config, 1):
+            if rid is None:
+                continue
+            role = guild.get_role(rid)
+            if role is None:
+                raise ValueError(f'{rank}위 역할을 찾을 수 없습니다 (ID {rid}).')
+            if role.is_default() or role.managed or role >= guild.me.top_role:
+                raise ValueError(f'{rank}위 역할을 관리할 수 없습니다 (ID {rid}). 역할 순서와 연동 여부를 확인하세요.')
+
+        # Keep the original rank index even when a slot is unassigned.
+        desired = {uid: config[index] for index, (uid, _) in enumerate(self.store.totals()[:3])
+                   if config[index] is not None}
         members = [m async for m in guild.fetch_members(limit=None)]
         present = {m.id for m in members}
         failed = False
