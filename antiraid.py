@@ -119,6 +119,10 @@ class AntiRaid:
         return (interaction.guild is not None and not self.blocked(interaction.user.id)
                 and (self.owner_check(interaction) or self.registered(interaction.user.id, interaction.guild.id)))
 
+    def has_backup(self, guild_id):
+        with closing(self.database()) as db:
+            return db.execute("SELECT 1 FROM raid_backups WHERE guild_id=?", (guild_id,)).fetchone() is not None
+
     def backup(self, guild_id):
         with closing(self.database()) as db:
             row = db.execute("SELECT saved,data,maps FROM raid_backups WHERE guild_id=?", (guild_id,)).fetchone()
@@ -241,7 +245,7 @@ class AntiRaid:
 
     async def audit(self, entry):
         kind = event_kind(entry)
-        if not kind or self.backup(entry.guild.id) is None:
+        if not kind or not self.has_backup(entry.guild.id):
             return
         
         if entry.user_id == getattr(self.bot.user,"id",None):
@@ -308,7 +312,6 @@ class AntiRaid:
             raise ValueError("미해결 의심자가 있어 기존 백업을 덮어쓸 수 없습니다.")
         roles = await guild.fetch_roles()
         channels, unsupported = await self.backup_channels(guild)
-        members = [m async for m in guild.fetch_members(limit=None)]
         settings = backup_settings.snapshot(self.database, guild.id)
         automatic = backup_settings.automatic_roles(settings)
         data = {"name":guild.name,"roles":[],"channels":[],"members":{},"unsupported":unsupported,
@@ -330,15 +333,18 @@ class AntiRaid:
             if isinstance(c,(discord.VoiceChannel,discord.StageChannel)):
                 item.update(bitrate=c.bitrate,user_limit=c.user_limit,rtc_region=c.rtc_region)
             data["channels"].append(item)
-        for member in members:
+        data["bot_ids"] = []
+        async for member in guild.fetch_members(limit=None):
+            if member.bot:
+                data["bot_ids"].append(member.id)
             data["member_names"][str(member.id)] = getattr(member, "display_name", str(member.id))
             data["members"][str(member.id)] = [r.id for r in member.roles if not r.is_default() and not r.managed and r.id not in automatic]
-        data["bot_ids"] = [m.id for m in members if m.bot]
         member_logs.exclude_logs(data)
         data["panel_names"] = server_setup.panel_names(data)
         with closing(self.database()) as db, db:
-            db.execute("INSERT OR REPLACE INTO raid_backups VALUES (?,?,?,?)",(guild.id,time.time(),json.dumps(data),json.dumps({"roles":{},"channels":{}})))
-        return f"역할 {len(roles)}개, 채널 {len(data['channels'])}개, 멤버 {len(members)}명, 설정·양식 {len(settings)}종 저장.{f' 자동 역할 제외 {len(automatic)}개.' if automatic else ''} 포럼·미디어·공지 채널 등 복구 미지원 {len(data['unsupported'])}개."
+            settings['__database__'] = backup_settings.save_archive(db, guild.id)
+            db.execute("INSERT OR REPLACE INTO raid_backups VALUES (?,?,?,?)",(guild.id,time.time(),json.dumps(data,separators=(",",":")),json.dumps({"roles":{},"channels":{}})))
+        return f"역할 {len(roles)}개, 채널 {len(data['channels'])}개, 멤버 {len(data['members'])}명, 설정·양식 {len(settings)}종 저장.{f' 자동 역할 제외 {len(automatic)}개.' if automatic else ''} 포럼·미디어·공지 채널 등 복구 미지원 {len(data['unsupported'])}개."
 
     def save_maps(self,guild_id,maps):
         with closing(self.database()) as db, db:
@@ -436,7 +442,7 @@ class AntiRaid:
         if not backup:
             raise ValueError("먼저 소유주가 /저장으로 백업해야 합니다.")
         _,data,maps=backup
-        automatic = set(data.get("automatic_roles", [])) | backup_settings.automatic_roles(data.get("settings", backup_settings.snapshot(self.database, guild.id)))
+        automatic = set(data.get("automatic_roles", [])) | backup_settings.automatic_roles(data["settings"] if "settings" in data else backup_settings.snapshot(self.database, guild.id))
         errors=[]
         try:
             await guild.edit(name=data["name"],reason="저장된 서버 이름 복구")
