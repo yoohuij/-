@@ -348,11 +348,11 @@ class PanelFeature:
             ids = [draft[k] for k in donation_keys if draft[k]]
             if len(ids) != len(set(ids)):
                 raise ValueError('금액별·순위별·기본 후원자 역할은 서로 다르게 지정해 주세요.')
-            with closing(self.ns['donation_feature'].store.connection()) as db:
+            with self.ns['donation_feature'].store.connection() as db:
                 legacy = [r[0] for r in db.execute('SELECT role_id FROM donation_tiers WHERE guild_id=? AND amount NOT IN (200000,400000,600000,1000000,3000000)', (guild.id,))]
             if not changed & {f'tier_{n}' for n in TIERS} and set(legacy) & set(ids):
                 raise ValueError('이 역할은 기존 다른 금액 단계에서 사용 중입니다. 기존 금액 설정을 먼저 정리해 주세요.')
-            with closing(self.ns['donation_feature'].store.connection()) as db:
+            with self.ns['donation_feature'].store.connection() as db:
                 tracked = {kind: {r[0] for r in db.execute(f'SELECT DISTINCT role_id FROM {table} WHERE guild_id=?', (guild.id,))} for kind, table in (('rank', 'donation_role_assignments'), ('tier', 'donation_tier_assignments'), ('common', 'donation_supporter_assignments'))}
             new_rank = {draft[k] for k in ('first', 'second', 'third')} - {None}
             new_tier = {draft[f'tier_{n}'] for n in TIERS} - {None}
@@ -406,7 +406,7 @@ class PanelFeature:
                     if changed & {'ranking_channel', 'ranking_text'} and config['ranking_channel'] and config['ranking_template']:
                         await donation.update_ranking(guild.id)
                 except (ValueError, discord.HTTPException) as exc:
-                    problems.append(f'후원 자동 반영: {type(exc).__name__}')
+                    problems.append(f'후원 자동 반영: {str(exc)[:350]}')
         category = self.ns['category_feature']
         if changed & {'categories', 'special', 'end', 'exempt_users', 'exempt_roles'}:
             for target in (self.bot.guilds if 'exempt_users' in changed else [guild]):
