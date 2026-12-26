@@ -627,6 +627,10 @@ async def restore_meeting(feature, guild, source, data, name=None):
     saved = {r['id']:r['name'] for r in data['roles']}
     names = Counter(saved.values())
     role_map = {source:guild.default_role}
+    templates = {r['id']: r for r in data['roles']}
+    existing_names = {role.name for role in roles}
+    attempted = set()
+    new_roles = []
     for role in roles:
         if not role.is_default() and names[role.name] == 1 and sum(x.name == role.name for x in roles) == 1:
             old = next(k for k,v in saved.items() if v == role.name)
@@ -652,6 +656,20 @@ async def restore_meeting(feature, guild, source, data, name=None):
         try:
             ow = {}
             for uid, is_role, allow, deny in row['overwrites']:
+                if is_role and uid not in role_map and uid not in attempted:
+                    attempted.add(uid)
+                    template = templates.get(uid)
+                    if (template and not template['managed'] and names[template['name']] == 1
+                            and template['name'] not in existing_names):
+                        try:
+                            role_map[uid] = await guild.create_role(
+                                name=template['name'], permissions=discord.Permissions(template['permissions']),
+                                colour=discord.Colour(template['colour']), hoist=template['hoist'],
+                                mentionable=template['mentionable'], reason=reason)
+                        except discord.HTTPException as exc:
+                            notes.append(f"역할 생성 실패 · {template['name']} ({exc.code})")
+                        else:
+                            new_roles.append(template['name'])
                 target = role_map.get(uid) if is_role else guild.get_member(uid)
                 if not is_role and target is None:
                     try:
@@ -706,4 +724,4 @@ async def restore_meeting(feature, guild, source, data, name=None):
             except discord.HTTPException:
                 notes.append('채널 순서 확인 필요')
     return (f"**회의세팅 결과 · {cat['name']}**\n하위 채널 {len(restored)}/{len(children)}개 · "
-            f"신규 생성 {created}개(카테고리 포함) · 패널 연결 {linked}개\n" + '\n'.join(notes))
+            f"역할 생성 {len(new_roles)}개 · 채널 생성 {created}개(카테고리 포함) · 패널 연결 {linked}개\n" + '\n'.join(notes))
