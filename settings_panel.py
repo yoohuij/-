@@ -44,7 +44,7 @@ REPLACED = (
     '관리자', '업자', '예외설정', '예외설정역할', '예외목록',
     '역할예외설정', '역할예외제거', '예외역할목록', '경고역할', '무법지대지정',
 )
-CATEGORIES = ('회의', '후원', '후원역할', '카테고리', '역할', '외활', '예외', '기타', '인증')
+CATEGORIES = ('회의', '개인 음성방', '후원', '후원역할', '카테고리', '역할', '외활', '예외', '기타', '인증')
 TIERS = (300, 100, 60, 40, 20)
 PAGE_SIZE = 6
 
@@ -101,7 +101,14 @@ for key, label in (('member', '서버원'), ('family', '팸원'), ('adult', '성
     FIELDS[f'verify_{key}'] = Field(label, 'verification_settings', f'{key}_role', 'role', assignable=True)
 FIELDS['welcome'] = Field('환영 메시지', 'verification_settings', 'welcome', 'message')
 FIELDS['welcome_channel'] = Field('메인채팅방', 'verification_settings', 'welcome_channel', 'text')
+FIELDS.update({
+    'pv_on': Field('개인 음성방 사용', 'personal_voice_enabled', 'guild_id', 'toggle'),
+    'pv_lobby': Field('생성용 음성채널', 'personal_voice_settings', 'lobby', 'lobby'),
+    'pv_cat': Field('생성 카테고리', 'personal_voice_settings', 'category_id', 'category'),
+    'pv_cap': Field('기본 인원 제한 (0은 무제한)', 'personal_voice_settings', 'cap', 'cap'),
+})
 PAGES = {
+    '개인 음성방': [('자동 생성', ['pv_lobby', 'pv_cat', 'pv_cap', 'pv_on'])],
     '회의': [('방 지정', ['meeting', 'chat', 'notice', 'reason', 'log'])],
     '후원': [('메시지·채널', ['donation_text', 'ranking_text', 'donation_channel', 'ranking_channel'])],
     '후원역할': [('금액별 역할', [f'tier_{n}' for n in TIERS]), ('기본·순위 역할', ['supporter', 'first', 'second', 'third'])],
@@ -170,6 +177,7 @@ class Store:
             current = self.read(guild_id, db)
             protected = set(changed)
             groups = (
+                {'pv_on','pv_cat','pv_lobby','pv_cap'},
                 {'away_activity', 'away_duration'},
                 {'categories', 'special', 'end', 'exempt_roles'},
                 {'meeting', 'chat', 'notice', 'reason', 'log', 'lawless_channel'},
@@ -291,6 +299,16 @@ class PanelFeature:
                 raise ValueError(f'{field.label}: 현재 서버의 @everyone 이외 역할을 선택해 주세요.')
             if field.assignable and (role.managed or guild.me is None or not guild.me.guild_permissions.manage_roles or role >= guild.me.top_role):
                 raise ValueError(f'{field.label}: 봇이 관리할 수 있는 하위 일반 역할이 필요합니다.')
+        elif field.kind in ('category', 'lobby'):
+            channel = guild.get_channel(value)
+            kind = discord.CategoryChannel if key == 'pv_cat' else discord.VoiceChannel
+            if not isinstance(channel, kind) or value in getattr(getattr(self.bot, 'personal_voice', None), 'rooms', {}):
+                raise ValueError('고정 음성채널과 생성 카테고리를 선택해 주세요.')
+            perms = channel.permissions_for(guild.me)
+            if not (perms.view_channel and perms.move_members and perms.connect):
+                raise ValueError('봇의 채널 보기, 연결, 멤버 이동 권한이 필요합니다.')
+            if key == 'pv_cat' and not (perms.manage_channels and perms.manage_roles and perms.send_messages and perms.embed_links):
+                raise ValueError('봇의 채널·권한 관리, 메시지 전송, 링크 첨부 권한이 필요합니다.')
         elif field.kind in ('text', 'voice'):
             channel = guild.get_channel(value)
             valid = isinstance(channel, discord.TextChannel) if field.kind == 'text' else isinstance(channel, (discord.VoiceChannel, discord.StageChannel))
@@ -316,6 +334,11 @@ class PanelFeature:
             values = set(draft[key]) - set(panel.base[key]) if field.multiple else [draft[key]]
             for value in values:
                 self.validate_reference(guild, key, value)
+        if changed & {'pv_on','pv_cat','pv_lobby','pv_cap'} and draft['pv_on']:
+            for key in ('pv_lobby','pv_cat'):
+                if not draft[key]:
+                    raise ValueError('개인 음성방의 생성용 채널과 카테고리를 모두 선택해 주세요.')
+                self.validate_reference(guild,key,draft[key])
         if any(k.startswith('profile_') for k in changed):
             roles = [draft[k] for k in FIELDS if k.startswith('profile_') and draft[k] is not None]
             if len(roles) != len(set(roles)):
@@ -438,13 +461,17 @@ class TextModal(discord.ui.Modal):
         field = FIELDS[key]
         super().__init__(title=field.label[:45], timeout=600)
         self.panel, self.key, self.revision = panel, key, panel.revision
-        self.input = discord.ui.TextInput(label=field.label[:45], style=discord.TextStyle.paragraph, default=panel.draft[key] or '', required=False, max_length=field.limit)
+        self.input = discord.ui.TextInput(label=field.label[:45], style=discord.TextStyle.paragraph, default=str(panel.draft[key] or ''), required=False, max_length=field.limit)
         if field.kind == 'duration':
             self.input.style = discord.TextStyle.short
             self.input.default = format_duration(panel.draft[key])
             self.input.required = True
             self.input.max_length = 8
             self.input.placeholder = '시간.분 (예: 4.30 = 4시간 30분, 1 = 1시간)'
+        if field.kind == 'cap':
+            self.input.style = discord.TextStyle.short
+            self.input.default = str(panel.draft[key] or 0)
+            self.input.max_length = 2
         if key == 'welcome':
             self.input.placeholder = '{user}님, 인증을 완료하셨습니다. 환영합니다!'
         self.add_item(self.input)
@@ -467,6 +494,10 @@ class TextModal(discord.ui.Modal):
             return
         try:
             value = parse_duration(self.input.value) if FIELDS[self.key].kind == 'duration' else self.input.value.strip() or None
+            if self.key == 'pv_cap':
+                if not value or not value.isascii() or not value.isdecimal() or int(value)>99:
+                    raise ValueError('0~99 사이의 숫자를 입력하세요.')
+                value = int(value)
         except ValueError as exc:
             await private_reply(interaction, str(exc), ephemeral=True)
             return
@@ -625,7 +656,7 @@ class Panel(discord.ui.LayoutView):
             user = self.guild.get_member(value) or self.feature.bot.get_user(value)
             name = discord.utils.escape_markdown(user.display_name[:70]) if user else '서버 밖 또는 확인되지 않은 유저'
             return f'<@{value}> · {name}'
-        if field.kind in ('text', 'voice'):
+        if field.kind in ('text', 'voice', 'category', 'lobby'):
             return f'<#{value}>' if self.guild.get_channel(value) else f'삭제되었거나 확인 불가한 채널 · {value}'
         if field.kind == 'toggle':
             return '켜짐' if value else '꺼짐'
@@ -646,6 +677,10 @@ class Panel(discord.ui.LayoutView):
             item = discord.ui.UserSelect(**opts)
         else:
             kinds = [discord.ChannelType.text, discord.ChannelType.news] if field.kind == 'text' else [discord.ChannelType.voice, discord.ChannelType.stage_voice]
+            if field.kind == 'category':
+                kinds = [discord.ChannelType.category]
+            if field.kind == 'lobby':
+                kinds = [discord.ChannelType.voice]
             item = discord.ui.ChannelSelect(channel_types=kinds, default_values=defaults, **opts)
         async def selected(interaction, select):
             if not self.feature.allowed(interaction, field.permission):
@@ -740,7 +775,7 @@ class Panel(discord.ui.LayoutView):
                         await self.redraw(interaction)
                     box.add_item(discord.ui.ActionRow(self.button('◀ 이전', previous, disabled=self.page == 0), self.button(f'{self.page + 1}/{total}', previous, disabled=True), self.button('다음 ▶', following, disabled=self.page + 1 == total)))
                     box.add_item(self.reference_picker(key, adding=True))
-                elif field.kind in ('message', 'duration'):
+                elif field.kind in ('message', 'duration', 'cap'):
                     async def edit(interaction, k=key):
                         if not self.feature.allowed(interaction, FIELDS[k].permission):
                             await private_reply(interaction, '변경 권한이 없습니다.', ephemeral=True)
@@ -760,6 +795,8 @@ class Panel(discord.ui.LayoutView):
                     if value and ('확인 불가' in self.display(key, value)):
                         box.add_item(discord.ui.TextDisplay(self.display(key, value)))
                     box.add_item(self.reference_picker(key))
+            if self.category == '개인 음성방':
+                box.add_item(discord.ui.TextDisplay('생성용 음성채널에 입장하면 지정한 카테고리에 방이 생깁니다. 기본 인원은 0(무제한)입니다.'))
             if self.category == '기타' and keys == ['raid_log']:
                 box.add_item(discord.ui.TextDisplay(self.feature.info(self.guild.id)))
             if self.category == '인증':
