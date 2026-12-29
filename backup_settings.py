@@ -7,6 +7,8 @@ import base64
 
 
 CONFIG = {
+    'personal_voice_settings': {'lobby':'channels', 'category_id':'channels'},
+    'personal_voice_enabled': {},
     'away_ratios': {},
     'profile_roles': {'role_id': 'roles'},
     'away_settings': {'channel_id': 'channels'},
@@ -79,7 +81,8 @@ def save_archive(db, source):
     tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
     for table in sorted(tables):
         if table.startswith('sqlite_') or table in {
-            'raid_backups', 'server_transfer_archives', 'raid_archive_chunks', 'member_log_settings'
+            'raid_backups', 'server_transfer_archives', 'raid_archive_chunks', 'member_log_settings',
+            'personal_voice_rooms', 'personal_voice_preferences'
         }:
             continue
         quoted = '"' + table.replace('"', '""') + '"'
