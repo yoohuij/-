@@ -407,12 +407,17 @@ async def plan_for(feature, guild, source, data):
         raise ValueError('역할·채널 관리 권한이 필요합니다.')
     roles = await guild.fetch_roles()
     channels = await fetch_channels(guild)
+    rooms = getattr(getattr(feature.bot, 'personal_voice', None), 'rooms', {})
+    parents = {c.category_id for c in channels if c.id in rooms}
+    channels = [c for c in channels if c.id not in rooms]
     member_logs.exclude_logs(data)
     protected_parents = {c.category_id for c in channels if c.type.value not in (0, 2, 4, 13)}
+    protected_parents.update(parents)
     logs = [c for c in channels if c.type.value in (0, 4) and c.id not in protected_parents
             and member_logs.is_log_name(c.name)]
     ids = {c.id for c in logs}
     plan = Plan(guild, source, data, roles, [c for c in channels if c.id not in ids])
+    plan.delete = [c for c in plan.delete if c.id not in parents]
     plan.old_logs = sorted(logs, key=lambda c: (c.type.value, c.id))
     # A shared category does not make its unrelated children log channels.
     other = [c for c in plan.delete if getattr(c, 'category_id', None) in ids]
@@ -619,7 +624,8 @@ async def restore_meeting(feature, guild, source, data, name=None):
     cat = cats[0]
     children = sorted((r for r in data['channels'] if r['category'] == cat['id']),
                       key=lambda r: r['position'])
-    live = await fetch_channels(guild)
+    rooms = getattr(getattr(feature.bot, 'personal_voice', None), 'rooms', {})
+    live = [c for c in await fetch_channels(guild) if c.id not in rooms]
     parents = [c for c in live if c.type.value == 4 and c.name == cat['name']]
     if len(parents) > 1:
         raise ValueError('대상 서버에 같은 이름의 회의 카테고리가 여러 개 있어 변경하지 않았습니다.')
