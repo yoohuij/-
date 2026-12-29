@@ -305,7 +305,8 @@ class AntiRaid:
             await self.report(entry.guild,incident_id,actor,details,result)
 
     async def backup_channels(self, guild):
-        return await server_setup.fetch_channels(guild), []
+        rooms = getattr(getattr(self.bot, 'personal_voice', None), 'rooms', {})
+        return [c for c in await server_setup.fetch_channels(guild) if c.id not in rooms], []
 
     async def save_backup(self, guild):
         if any(g==guild.id for g,u in self.suspended):
