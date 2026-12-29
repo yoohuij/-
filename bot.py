@@ -961,10 +961,16 @@ class AttendanceBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.application_owner_id: int | None = None
 
+    async def close(self):
+        if hasattr(self, 'personal_voice'):
+            await self.personal_voice.shutdown()
+        await super().close()
+
     async def setup_hook(self) -> None:
         app_info = await self.application_info()
         self.application_owner_id = app_info.owner.id
         antiraid_feature.restore_views()
+        self.personal_voice.register()
         self.add_view(AbsenceApplyView())
         self.add_view(MeetingEndView())
         self.add_view(MeetingAnnouncementView())
@@ -2262,6 +2268,7 @@ async def on_guild_role_create(role: discord.Role):
 @bot.event
 async def on_ready():
     voice_activity_feature.start()
+    await bot.personal_voice.ready()
     request_safety_feature.schedule_startup(run_startup_updates)
 
 
@@ -2540,6 +2547,17 @@ antiraid_feature.reconcile_settings = reconcile_backup_settings
 
 import external_activity
 external_activity.install(bot, globals())
+
+import personal_voice
+bot.personal_voice = personal_voice.VoiceRooms(bot, lambda: sqlite3.connect(DATABASE_PATH))
+previous_voice_update = bot.on_voice_state_update
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    await asyncio.gather(previous_voice_update(member, before, after),
+                         bot.personal_voice.event(member, before, after))
+
 
 import settings_panel
 settings_panel_feature = settings_panel.install(bot, globals())
